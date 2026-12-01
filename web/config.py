@@ -30,6 +30,9 @@ def get_default_config():
             "session_lifetime_hours": 24,
             # Opgehoogd bij wachtwoord-/2FA-wijziging: maakt oude sessies ongeldig
             "session_epoch": 0,
+            # Passkeys (WebAuthn): alleen publieke sleutels, per hostnaam
+            "passkeys": [],
+            "passkey_user_id": None,
         },
         "smtp": {
             "host": "",
