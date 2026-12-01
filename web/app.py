@@ -144,10 +144,18 @@ app.config['SESSION_COOKIE_SAMESITE'] = 'Lax'
 # die langer openstaat faalt. Het token is al aan de sessie gebonden, dus
 # laat het net zo lang leven als de sessie.
 app.config['WTF_CSRF_TIME_LIMIT'] = None
+# Geen Referer-eis over HTTPS. Die stond in de praktijk nooit aan (de app zag
+# achter de proxy nooit https, zie serve()); nu wel aanzetten zou elke POST
+# breken bij een proxy die een andere Host doorgeeft of een browser zonder
+# Referer. Het sessiegebonden token + SameSite-cookie blijven de bescherming.
+app.config['WTF_CSRF_SSL_STRICT'] = False
 csrf = CSRFProtect(app)
 
 # App draait achter nginx op dezelfde host: vertrouw één proxy-hop zodat
 # request.remote_addr de echte client-IP is (rate limiting + audit logs).
+# Onder waitress filtert waitress de headers al op de vertrouwde proxy (zie
+# serve() onderaan); ProxyFix leest daarna dezelfde waarden en is vooral
+# nodig voor de dev-server-terugval.
 app.wsgi_app = ProxyFix(app.wsgi_app, x_for=1, x_proto=1)
 
 # Content-Security-Policy: alles (ook Chart.js en fonts) wordt lokaal geserveerd,
@@ -11230,4 +11238,16 @@ if __name__ == '__main__':
         # doorgestuurd worden, niet gebufferd tot de standaard 18KB.
         # 16 threads: trage requests (apt, certbot, SSE-updatestream) mogen
         # niet de hele app laten wachten, ook niet op static files.
-        serve(app, host=host, port=port, threads=16, send_bytes=1)
+        # Proxy-headers: waitress gooit X-Forwarded-For/-Proto standaard weg
+        # (clear_untrusted_proxy_headers), dus ProxyFix kreeg ze nooit te
+        # zien: elke bezoeker was 127.0.0.1 (één gedeelde login rate limit,
+        # audit log zonder echte IP's) en de app zag nooit https, waardoor
+        # passkeys niet toegevoegd konden worden. Waitress vertrouwt nu zelf
+        # de reverse proxy op deze host; een directe verbinding van elders
+        # kan de headers nog steeds niet vervalsen. Proxy op een ander adres
+        # (bijv. een Docker-bridge): VPS_MANAGER_TRUSTED_PROXY=<ip>.
+        serve(app, host=host, port=port, threads=16, send_bytes=1,
+              trusted_proxy=os.environ.get('VPS_MANAGER_TRUSTED_PROXY', '127.0.0.1'),
+              trusted_proxy_count=1,
+              trusted_proxy_headers='x-forwarded-for x-forwarded-proto',
+              clear_untrusted_proxy_headers=True)

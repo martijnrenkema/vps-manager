@@ -394,7 +394,7 @@ Restore order:
 
 ## Reverse Proxy Configuration
 
-Example reverse proxy config for the web dashboard:
+Example reverse proxy config for the web dashboard. The proxy must send `X-Forwarded-For` and `X-Forwarded-Proto` (both examples below do): the app uses them for the real client IP (login rate limiting, audit log) and to know it is served over HTTPS (passkeys). Only a proxy connecting from `127.0.0.1` is trusted; for a proxy on another address (e.g. a Docker bridge), set `VPS_MANAGER_TRUSTED_PROXY=<its IP>` in `.env`. Direct connections from anywhere else can't fake these headers.
 
 ### Nginx
 
@@ -460,6 +460,10 @@ Then remove the public server block of the dashboard and its certificate (`sudo 
 - Passkeys belong to a hostname: add them on the `ts.net` address.
 
 ## Changelog
+
+### v2.4.1 - Real Client IP and HTTPS Behind the Proxy
+- **Fix: passkeys could not be added** - Settings said "Passkeys need HTTPS" on an HTTPS dashboard. Waitress removed the `X-Forwarded-Proto` header of the reverse proxy before the app could read it, so the app always thought it was served over plain HTTP
+- **Fix: every visitor had IP 127.0.0.1 (since v1.9.0)** - Waitress also removed `X-Forwarded-For`. The login rate limit was therefore shared by all visitors: five wrong passwords from anywhere locked everyone out for five minutes, including you. The audit log and the "you are about to ban your own IP" warning had no real IPs either. Waitress now trusts the reverse proxy on `127.0.0.1` (`VPS_MANAGER_TRUSTED_PROXY` for a proxy elsewhere); direct connections still can't fake these headers. The HTTPS referrer check of the CSRF protection stays off, as it effectively was, so proxies that pass a different `Host` keep working
 
 ### v2.4.0 - Passkeys
 - **Sign in with a passkey** - Touch ID, Windows Hello, an Android fingerprint or a security key signs you in in one step instead of password + 2FA code. Passkeys are added and removed under Settings → Passkeys (current password required to add one). Every sign-in requires user verification, challenges are single-use and bound to the session, failed attempts count towards the login rate limit, and the server stores only public keys. Password + 2FA keeps working as a fallback. Needs HTTPS and a domain name; the new `webauthn` dependency is installed by the in-app update (skipped on Python 3.8, where the app runs without passkeys)

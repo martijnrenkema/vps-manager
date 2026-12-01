@@ -1,24 +1,20 @@
-# v2.4.0 — Passkeys
+# v2.4.1 — Real Client IP and HTTPS Behind the Proxy
 
-Sign in with Touch ID, a fingerprint or a security key, in one step.
+Passkeys can now be added, and the app sees who is really connecting.
 
 ## Upgrading
 
-Update in the app as usual. The update installs one new Python package, `webauthn`. On Python 3.8 it is skipped and the app runs without passkeys.
+Update in the app as usual.
 
-Nothing changes until you add a passkey: the login page only shows the passkey button once one is registered for the address you're on.
-
-Optional: copy `web/nas-pull-backup.sh` to your NAS if you want the new `WEBHOOK_RESOLVE` setting (see below). Old copies keep working.
+Your reverse proxy must send `X-Forwarded-For` and `X-Forwarded-Proto`. The nginx and Caddy examples in the README do. Is the proxy not on the same server (connecting from another address than `127.0.0.1`)? Set `VPS_MANAGER_TRUSTED_PROXY=<its IP>` in `.env`; otherwise the app keeps working as before, without real client IPs.
 
 ## What's new
 
-**Passkeys.**
-- Settings → Passkeys → **Add passkey** registers Touch ID, Windows Hello, an Android fingerprint or a security key. Your current password is asked first.
-- The login page then shows **Sign in with passkey**. One fingerprint and you're in, without password or 2FA code.
-- Safer than password + code: a passkey can't be phished (the browser only gives it to the address it was made for), every sign-in needs your fingerprint, face or device PIN, and the server only stores a public key.
-- Password + 2FA keeps working as a fallback. Removing a passkey signs out your other sessions.
-- Needs HTTPS and a domain name. A passkey belongs to one hostname; on another address you add a new one.
+**Fix: passkeys could not be added.** Settings said "Passkeys need HTTPS" on an HTTPS dashboard. The web server (waitress) removed the proxy's `X-Forwarded-Proto` header, so the app always thought it was served over plain HTTP.
 
-**Dashboard only inside your tailnet.** The README now explains how to take the dashboard off the internet and serve it only over Tailscale with `tailscale serve`, with nginx on a loopback port in between. Your public sites are not affected.
+**Fix: every visitor had IP 127.0.0.1 (since v1.9.0).** The same thing happened to `X-Forwarded-For`. As a result:
+- the login rate limit was shared by all visitors: five wrong passwords from anywhere locked everyone out for five minutes, including you;
+- the audit log showed 127.0.0.1 for everything;
+- the warning before banning your own IP never triggered.
 
-**NAS pull: `WEBHOOK_RESOLVE`.** For a dashboard that is only reachable over Tailscale while the NAS can't look up `*.ts.net` names: `WEBHOOK_RESOLVE=vps.example.ts.net:443:100.x.y.z` in the NAS `.backup_env` points the webhook at the tailnet IP.
+Waitress now trusts the reverse proxy on `127.0.0.1`. Direct connections from anywhere else still can't fake these headers.
