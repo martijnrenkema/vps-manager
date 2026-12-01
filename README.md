@@ -58,6 +58,7 @@ Web dashboard for managing Ubuntu VPS servers. Runs on the VPS itself and provid
 - **Firewall & Security** - UFW rules with search, fail2ban/manual filter and paging; Fail2ban config, IPv4/IPv6 banning/unbanning, ban duration tracking, whitelist management; warns before changes that would lock you out of SSH
 - **DDoS Detection** - Connection monitoring, SYN flood detection, per-IP thresholds
 - **2FA Authentication** - TOTP authenticator app or email-based 2FA with configurable SMTP
+- **Passkeys** - Sign in with Touch ID, a fingerprint, face unlock or a security key in one step (WebAuthn, user verification required); password + 2FA stays as a fallback
 - **Backup Monitoring** - Status tracking, history timeline, backup file downloads, webhook endpoint
 - **Audit Log** - Full audit trail for all actions with user, IP, and timestamp
 - **Terminal Allowlist** - Command allowlist approach with subshell escape blocking, all blocked commands logged
@@ -145,12 +146,13 @@ web/
 ├── static/
 │   ├── style.css       # Dark theme stylesheet
 │   ├── sw.js           # Service worker (push notifications)
+│   ├── passkeys.js     # Passkey sign-in and registration (WebAuthn)
 │   ├── manifest.json   # PWA manifest
 │   ├── *.png           # App icons
 │   └── vendor/         # Bootstrap CSS/JS + Inter font (no CDN)
 └── templates/
     ├── base.html        # Layout with sidebar navigation
-    ├── login.html       # Login + 2FA
+    ├── login.html       # Login, 2FA and passkey sign-in
     ├── dashboard.html   # Server overview with metrics charts
     ├── websites.html    # Hosted sites
     ├── uptime.html      # Uptime monitoring with response chart
@@ -191,6 +193,15 @@ Set credentials via environment variables (recommended) or config:
 export VPS_MANAGER_USER=admin
 export VPS_MANAGER_PASS=your-password
 ```
+
+#### Passkeys
+
+Settings → Passkeys → **Add passkey** registers Touch ID, Windows Hello, an Android fingerprint or a security key (your current password is asked first). The login page then shows **Sign in with passkey**, which signs you in in one step, without password or 2FA code. Every sign-in requires user verification (fingerprint, face or device PIN), so a passkey counts as two factors, and it can't be phished: the browser only hands it to the address it was created on. The server stores only the public key.
+
+- Passkeys need HTTPS and a domain name (or `http://localhost`); they don't work on a bare IP address.
+- A passkey is tied to the hostname it was added on. Moving the dashboard to another hostname means adding new passkeys there; the old ones are listed as "other address" and can be removed.
+- Removing a passkey signs out all other sessions.
+- Lost all your devices? Sign in with password + 2FA as usual. The passkeys live in `auth.passkeys` in `data/config.json`.
 
 ### Web Server
 
@@ -349,6 +360,7 @@ The NAS script:
 - Creates daily hard-link snapshots in `/volume1/Backup/vps/snapshots/YYYYMMDD`.
 - Keeps snapshots for 14 days by default (`RETENTION_DAYS=14`), but always keeps the newest 3 (`KEEP_MIN_SNAPSHOTS=3`), so a long VPS outage never prunes every snapshot.
 - Reports failure when the newest VPS checksum manifest is older than 8 days (`MAX_BACKUP_AGE_DAYS=8`, `0` disables), i.e. the VPS backup itself stopped running. The default tolerates a weekly VPS backup schedule; with the daily default cron job you can tighten it to `MAX_BACKUP_AGE_DAYS=2` in the NAS `.backup_env`.
+- Dashboard only reachable over Tailscale, and the NAS can't look up its `*.ts.net` name (no MagicDNS, e.g. Synology with its own DNS servers)? Point the name at the tailnet IP of the VPS for the webhook call: `WEBHOOK_RESOLVE=vps.example.ts.net:443:100.x.y.z` in the NAS `.backup_env` (passed to curl as `--resolve`).
 
 ### Restore Checklist
 
@@ -378,6 +390,7 @@ Restore order:
 - [cryptography](https://cryptography.io/) - VAPID key generation
 - [pyotp](https://github.com/pyauth/pyotp) - TOTP two-factor authentication
 - [qrcode](https://github.com/lincolnloop/python-qrcode) - QR code generation for 2FA setup
+- [webauthn](https://github.com/duo-labs/py_webauthn) - Passkey (WebAuthn) verification
 
 ## Reverse Proxy Configuration
 
@@ -413,7 +426,45 @@ vps.example.com {
 
 Caddy automatically provisions and renews SSL certificates via Let's Encrypt.
 
+### Tailscale only (no public access)
+
+The dashboard can run root commands, so it doesn't have to be on the internet at all. With [Tailscale](https://tailscale.com/) on the server, `tailscale serve` publishes it only inside your tailnet, with its own HTTPS certificate (`https://<machine>.<tailnet>.ts.net`). Your public sites are not affected.
+
+```bash
+sudo tailscale up --accept-dns=false      # keep the server's own DNS as it is
+sudo tailscale serve --bg --https=443 http://127.0.0.1:8081
+```
+
+Keep nginx in between for the rate limits and phpMyAdmin, on a loopback-only port. `tailscale serve` puts the tailnet IP of the client in `X-Forwarded-For`; pass that on so login rate limiting and the audit log see the real device:
+
+```nginx
+server {
+    listen 127.0.0.1:8081;
+    server_name _;                   # '_' keeps it out of the site list and uptime checks
+
+    set_real_ip_from 127.0.0.1;
+    real_ip_header X-Forwarded-For;
+
+    location / {
+        proxy_pass http://127.0.0.1:5050;
+        proxy_set_header Host $host;
+        proxy_set_header X-Forwarded-For $remote_addr;
+        proxy_set_header X-Forwarded-Proto https;
+    }
+}
+```
+
+Then remove the public server block of the dashboard and its certificate (`sudo certbot delete --cert-name vps.example.com`). Things to check:
+- The VPS backup script already reports to `http://127.0.0.1:5050`. A NAS that reports over the tailnet without MagicDNS needs `WEBHOOK_RESOLVE` (see Remote Pull Script).
+- In the Tailscale admin console, disable key expiry for the server; otherwise it drops off the tailnet after 180 days. SSH stays available as a way back in: `ssh -L 5050:127.0.0.1:5050 server`, then open `http://localhost:5050`.
+- Passkeys belong to a hostname: add them on the `ts.net` address.
+
 ## Changelog
+
+### v2.4.0 - Passkeys
+- **Sign in with a passkey** - Touch ID, Windows Hello, an Android fingerprint or a security key signs you in in one step instead of password + 2FA code. Passkeys are added and removed under Settings → Passkeys (current password required to add one). Every sign-in requires user verification, challenges are single-use and bound to the session, failed attempts count towards the login rate limit, and the server stores only public keys. Password + 2FA keeps working as a fallback. Needs HTTPS and a domain name; the new `webauthn` dependency is installed by the in-app update (skipped on Python 3.8, where the app runs without passkeys)
+- **Tailscale-only setup documented** - How to serve the dashboard only inside a tailnet with `tailscale serve`, with nginx on a loopback port in between (README, Reverse Proxy Configuration)
+- **NAS pull: `WEBHOOK_RESOLVE`** - `nas-pull-backup.sh` can pin the dashboard name to an address (`curl --resolve`), for a dashboard only reachable over Tailscale while the NAS has no MagicDNS
 
 ### v2.3.2 - Quieter Alerts and Separate Backup Status
 - **Load alerts on the 15-minute average** - The load alert used the 1-minute average, so every cron job or backup that briefly pushed it above the number of cores sent a notification (89 of the last 100 on one server). It now uses the 15-minute average. Load, RAM and swap alerts are no longer re-sent every time their number changes; after recovery and the cooldown a new one follows

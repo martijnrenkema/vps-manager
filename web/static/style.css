@@ -2176,6 +2176,34 @@ input[type="radio"] {
     background: var(--btn-primary-hover);
 }
 
+.btn-login:disabled {
+    opacity: 0.6;
+    cursor: wait;
+}
+
+.btn-passkey {
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+}
+
+.login-divider {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin: 18px 0;
+    font-size: 12px;
+    color: var(--text-3);
+}
+
+.login-divider::before,
+.login-divider::after {
+    content: "";
+    flex: 1;
+    border-top: 1px solid var(--line);
+}
+
 .alert {
     padding: 9px 12px;
     border-radius: var(--r-sm);

@@ -118,6 +118,68 @@
     </div>
 </details>
 
+<!-- Passkeys: open while none are registered -->
+<details class="card card-collapsible" id="passkeyCard"{% if not passkeys %} open{% endif %}>
+    <summary class="card-header">{{ icon('key') }} Passkeys
+        <span class="summary-hint">{% if passkeys %}{{ passkeys|length }} registered{% else %}None registered{% endif %}</span>
+    </summary>
+    <div class="card-body">
+        <p style="color:var(--text-secondary);font-size:14px;margin-bottom:16px">
+            Sign in with Touch ID, a fingerprint, face unlock or a security key, in one step instead of password + 2FA code.
+            A passkey only works on the address where you added it and can't be phished. Your password and 2FA keep working as a fallback.
+        </p>
+
+        {% if passkeys %}
+        <div class="table-wrap" style="margin-bottom:16px">
+            <table class="table-responsive-cards">
+                <thead>
+                    <tr>
+                        <th>Name</th>
+                        <th>Address</th>
+                        <th>Added</th>
+                        <th>Last used</th>
+                        <th class="r"><span class="sr-only">Actions</span></th>
+                    </tr>
+                </thead>
+                <tbody>
+                    {% for p in passkeys %}
+                    <tr>
+                        <td data-label="Name">{{ p.name }}{% if p.synced %} <span class="badge badge-green" title="Synced through iCloud Keychain, Google Password Manager or a password manager">synced</span>{% endif %}</td>
+                        <td data-label="Address" class="muted">{{ p.rp_id }}{% if p.other_host %} <span class="badge badge-yellow" title="This passkey only works on {{ p.rp_id }}, not on the address you're using now">other address</span>{% endif %}</td>
+                        <td data-label="Added" class="muted">{{ p.created[:10] or '-' }}</td>
+                        <td data-label="Last used" class="muted">{{ p.last_used[:16]|replace('T', ' ') if p.last_used else 'never' }}</td>
+                        <td class="r"><button type="button" class="btn btn-sm btn-ghost btn-red" data-id="{{ p.id }}" data-name="{{ p.name }}" onclick="deletePasskey(this.dataset.id, this.dataset.name)">{{ icon('trash', 14) }} Remove</button></td>
+                    </tr>
+                    {% endfor %}
+                </tbody>
+            </table>
+        </div>
+        {% endif %}
+
+        {% if passkey_unavailable %}
+        <p style="font-size:13px;color:var(--text-muted)">Passkeys can't be added here: {{ passkey_unavailable }}.</p>
+        {% else %}
+        <p id="passkeyUnsupported" style="font-size:13px;color:var(--text-muted)" hidden>This browser can't create passkeys.</p>
+        <button type="button" class="btn btn-green" id="passkeyAddBtn" onclick="showPasskeyAdd()">{{ icon('plus') }} Add passkey</button>
+        <div id="passkeyAdd" style="display:none;margin-top:16px">
+            <div class="form-group" style="max-width:300px">
+                <label for="passkey_name">Name (to recognise it in this list)</label>
+                <input type="text" id="passkey_name" class="form-control" maxlength="64">
+            </div>
+            <div class="form-group" style="max-width:300px">
+                <label for="passkey_password">Current password</label>
+                <input type="password" id="passkey_password" class="form-control" autocomplete="current-password">
+            </div>
+            <div style="display:flex;gap:8px">
+                <button type="button" class="btn btn-primary" id="passkeyCreateBtn" onclick="addPasskey()">Continue</button>
+                <button type="button" class="btn" onclick="cancelPasskeyAdd()">Cancel</button>
+            </div>
+            <small style="display:block;margin-top:8px;color:var(--text-muted)">Your browser then asks for Touch ID, your fingerprint or your security key.</small>
+        </div>
+        {% endif %}
+    </div>
+</details>
+
 <!-- SMTP / Email Settings: collapsed once a host is set -->
 <details class="card card-collapsible" id="smtpCard"{% if not config.smtp.host %} open{% endif %}>
     <summary class="card-header">{{ icon('mail') }} Email / SMTP Settings
@@ -420,6 +482,7 @@
 {% endblock %}
 
 {% block scripts %}
+<script src="{{ url_for('static', filename='passkeys.js') }}?v={{ asset_v }}"></script>
 <script>
 async function changePassword(e) {
     e.preventDefault();
@@ -587,6 +650,66 @@ async function disable2FA() {
             showToast(data.message, 'error');
         }
     } catch(e) { showToast('Error: ' + e.message, 'error'); }
+}
+
+// --- Passkeys ---
+
+(function () {
+    var btn = document.getElementById('passkeyAddBtn');
+    if (btn && !(window.vmPasskey && vmPasskey.supported())) {
+        btn.hidden = true;
+        var note = document.getElementById('passkeyUnsupported');
+        if (note) note.hidden = false;
+    }
+})();
+
+function showPasskeyAdd() {
+    document.getElementById('passkeyAddBtn').style.display = 'none';
+    document.getElementById('passkeyAdd').style.display = 'block';
+    var name = document.getElementById('passkey_name');
+    if (!name.value) name.value = vmPasskey.suggestName();
+    document.getElementById('passkey_password').focus();
+}
+
+function cancelPasskeyAdd() {
+    document.getElementById('passkeyAdd').style.display = 'none';
+    document.getElementById('passkeyAddBtn').style.display = '';
+    document.getElementById('passkey_password').value = '';
+}
+
+async function addPasskey() {
+    var name = document.getElementById('passkey_name').value.trim();
+    var pw = document.getElementById('passkey_password');
+    if (!pw.value) { showToast('Enter your current password', 'error'); pw.focus(); return; }
+    var btn = document.getElementById('passkeyCreateBtn');
+    btn.disabled = true;
+    try {
+        var msg = await vmPasskey.register(csrfToken, pw.value, name);
+        showToast(msg, 'success');
+        location.reload();
+    } catch (e) {
+        showToast(vmPasskey.friendlyError(e), 'error');
+        btn.disabled = false;
+    }
+}
+
+function deletePasskey(id, name) {
+    showConfirm('Remove passkey', 'Remove passkey "' + name + '"? It can no longer be used to sign in, and other devices are signed out.', async function () {
+        try {
+            var res = await fetch('/settings/passkeys/delete', {
+                method: 'POST',
+                headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
+                body: JSON.stringify({ id: id }),
+            });
+            var data = await res.json();
+            if (res.ok) {
+                showToast(data.message, 'success');
+                location.reload();
+            } else {
+                showToast(data.message, 'error');
+            }
+        } catch (e) { showToast('Error: ' + e.message, 'error'); }
+    }, { confirmLabel: 'Remove' });
 }
 
 // --- SMTP Functions ---

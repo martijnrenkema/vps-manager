@@ -1,34 +1,24 @@
-# v2.3.2 — Quieter Alerts and Separate Backup Status
+# v2.4.0 — Passkeys
 
-Fewer false notifications, and a failed backup can no longer hide behind a successful NAS pull.
+Sign in with Touch ID, a fingerprint or a security key, in one step.
 
 ## Upgrading
 
-Update in the app as usual. Then, if you use the backup scripts:
+Update in the app as usual. The update installs one new Python package, `webauthn`. On Python 3.8 it is skipped and the app runs without passkeys.
 
-- **Reinstall the backup scripts** to get the new SQLite handling and the `source` field: `sudo install -m 750 web/vps-backup.sh /usr/local/bin/vps-backup.sh` on the server, and copy `web/nas-pull-backup.sh` to your NAS. Old copies keep working; their reports are assigned by their text.
-- **`EXTRA_SQLITE_DBS` backups get new file names** that keep the full file name (`opt_app_data_db.sqlite3_DATE.sqlite.gz` instead of `opt_app_data_db_DATE.sqlite.gz`). Old files expire through retention as usual.
-- **Optional: rotate the PM2 logs.** See `deploy/logrotate-vps-manager-pm2` and the Backup setup section in the README.
+Nothing changes until you add a passkey: the login page only shows the passkey button once one is registered for the address you're on.
 
-Backup alerts get new keys per source. An alert that is active during the upgrade may be sent once more, and a dismissed backup alert may come back once.
+Optional: copy `web/nas-pull-backup.sh` to your NAS if you want the new `WEBHOOK_RESOLVE` setting (see below). Old copies keep working.
 
 ## What's new
 
-**Quieter alerts.**
-- The load alert uses the 15-minute average instead of the 1-minute one, so short peaks from cron jobs or backups no longer send a notification.
-- Load, RAM and swap alerts are no longer re-sent every time their number changes.
-- The app's own update check no longer delays alerts, and "self-healing gave up" is not re-sent after a long update.
+**Passkeys.**
+- Settings → Passkeys → **Add passkey** registers Touch ID, Windows Hello, an Android fingerprint or a security key. Your current password is asked first.
+- The login page then shows **Sign in with passkey**. One fingerprint and you're in, without password or 2FA code.
+- Safer than password + code: a passkey can't be phished (the browser only gives it to the address it was made for), every sign-in needs your fingerprint, face or device PIN, and the server only stores a public key.
+- Password + 2FA keeps working as a fallback. Removing a passkey signs out your other sessions.
+- Needs HTTPS and a domain name. A passkey belongs to one hostname; on another address you add a new one.
 
-**Separate backup status.**
-- The VPS backup and the NAS pull each have their own last success and failure, on the Backup page, in the alerts and in the security audit.
-- Webhook updates are locked and written atomically.
+**Dashboard only inside your tailnet.** The README now explains how to take the dashboard off the internet and serve it only over Tailscale with `tailscale serve`, with nginx on a loopback port in between. Your public sites are not affected.
 
-**Safer SQLite backups.**
-- Databases under `/var/www` are snapshotted as their owner, with an integrity check, so no root-owned `-wal`/`-shm` files are left behind.
-- Relative `EXTRA_*` paths are rejected with a warning.
-- `db.sqlite` and `db.sqlite3` in one folder no longer overwrite each other.
-
-**For other setups.**
-- The nginx pages use the Sites enabled / Sites available directories from Settings.
-- SSH logs fall back to the systemd journal when there is no `auth.log` (Debian 12).
-- The SSL warning colours agree on the boundary day everywhere.
+**NAS pull: `WEBHOOK_RESOLVE`.** For a dashboard that is only reachable over Tailscale while the NAS can't look up `*.ts.net` names: `WEBHOOK_RESOLVE=vps.example.ts.net:443:100.x.y.z` in the NAS `.backup_env` points the webhook at the tailnet IP.

@@ -64,6 +64,18 @@ try:
 except ImportError:
     HAS_2FA = False
 
+try:
+    import webauthn
+    from webauthn.helpers import base64url_to_bytes, bytes_to_base64url
+    from webauthn.helpers.exceptions import WebAuthnException
+    from webauthn.helpers.structs import (
+        AuthenticatorSelectionCriteria, PublicKeyCredentialDescriptor,
+        ResidentKeyRequirement, UserVerificationRequirement,
+    )
+    HAS_WEBAUTHN = True
+except ImportError:
+    HAS_WEBAUTHN = False
+
 from config import load_config, save_config
 
 # Load .env file if it exists (before any os.environ.get calls)
@@ -2423,15 +2435,200 @@ def _bump_session_epoch():
     session['epoch'] = _session_epoch()
 
 
-def _start_session(username, method):
+def _begin_session(username, method, details=None):
     # Verse sessie tegen session fixation
     session.clear()
     session.permanent = True
     session['logged_in'] = True
     session['username'] = username
     session['epoch'] = _session_epoch()
-    log_audit('login', {'method': method})
+    log_audit('login', {'method': method, **(details or {})})
+
+
+def _start_session(username, method):
+    _begin_session(username, method)
     return redirect(url_for('dashboard'))
+
+
+# ---------------------------------------------------------------------------
+# Passkeys (WebAuthn): inloggen met Touch ID, vingerafdruk of security key
+# ---------------------------------------------------------------------------
+# Een passkey is een sleutelpaar dat aan één hostnaam vastzit; de server
+# bewaart alleen de publieke sleutel. Er wordt altijd user verification
+# geëist (vingerafdruk, gezicht of apparaatwachtwoord), dus een passkey telt
+# als twee factoren en vervangt wachtwoord + 2FA in één stap. Wachtwoord +
+# 2FA blijft daarnaast werken als reserve.
+
+_PASSKEY_CHALLENGE_LIFETIME = 300
+_PASSKEY_MAX_PENDING = 200
+_PASSKEY_MAX_PENDING_PER_IP = 5
+_PASSKEY_MAX_CREDENTIALS = 20
+# Uitgegeven challenges, server-side zodat elke challenge maar één keer
+# bruikbaar is (de sessie is een signed cookie en kan opnieuw ingestuurd
+# worden): {challenge_b64: {'kind', 'rp_id', 'origin', 'ip', 'expires'}}
+_passkey_challenges = {}
+_passkey_lock = threading.Lock()
+
+
+def _passkey_rp():
+    """(rp_id, origin) voor dit verzoek, of (None, reden).
+
+    WebAuthn werkt alleen op een domeinnaam via HTTPS, of op localhost. Bij
+    een fetch stuurt de browser een Origin-header mee; die bevat ook een
+    afwijkende poort, die achter een reverse proxy uit de Host-header kan
+    vallen. De browser controleert zelf dat de rp_id bij de pagina hoort."""
+    origin = (request.headers.get('Origin') or '').strip().lower()
+    if not origin or origin == 'null':
+        origin = f'{request.scheme}://{(request.host or "").lower()}'
+    parts = urllib.parse.urlsplit(origin)
+    hostname = parts.hostname or ''
+    if not hostname or parts.scheme not in ('http', 'https'):
+        return None, 'Unknown address'
+    try:
+        ipaddress.ip_address(hostname)
+        return None, 'Passkeys need a domain name, not an IP address'
+    except ValueError:
+        pass
+    if parts.scheme != 'https' and hostname != 'localhost':
+        return None, 'Passkeys need HTTPS'
+    return hostname, f'{parts.scheme}://{parts.netloc}'
+
+
+def _passkeys():
+    keys = CONFIG['auth'].get('passkeys')
+    return keys if isinstance(keys, list) else []
+
+
+def _passkeys_for(rp_id):
+    return [p for p in _passkeys() if isinstance(p, dict) and p.get('rp_id') == rp_id]
+
+
+def _passkey_login_available():
+    if not HAS_WEBAUTHN:
+        return False
+    rp_id, _ = _passkey_rp()
+    return bool(rp_id and _passkeys_for(rp_id))
+
+
+def _passkey_user_id():
+    """Vaste, willekeurige user handle (geen gebruikersnaam: die zou in de
+    passkey zelf terechtkomen en kan later wijzigen)."""
+    with _config_runtime_lock:
+        uid = CONFIG['auth'].get('passkey_user_id')
+        if not isinstance(uid, str) or not uid:
+            uid = bytes_to_base64url(secrets.token_bytes(16))
+            CONFIG['auth']['passkey_user_id'] = uid
+            save_config(CONFIG)
+    return base64url_to_bytes(uid)
+
+
+def _passkey_new_challenge(kind, rp_id, origin):
+    challenge = secrets.token_bytes(32)
+    key = bytes_to_base64url(challenge)
+    now = time.time()
+    ip = request.remote_addr or ''
+    with _passkey_lock:
+        for k in [k for k, v in _passkey_challenges.items() if v['expires'] < now]:
+            del _passkey_challenges[k]
+        # Begrensd per IP en in totaal: de login-variant is ongeauthenticeerd.
+        # Per IP eerst, zodat één bron de challenges van anderen niet wegdrukt.
+        own = sorted((k for k, v in _passkey_challenges.items() if v['ip'] == ip),
+                     key=lambda k: _passkey_challenges[k]['expires'])
+        for k in own[:max(0, len(own) - _PASSKEY_MAX_PENDING_PER_IP + 1)]:
+            del _passkey_challenges[k]
+        while len(_passkey_challenges) >= _PASSKEY_MAX_PENDING:
+            oldest = min(_passkey_challenges, key=lambda k: _passkey_challenges[k]['expires'])
+            del _passkey_challenges[oldest]
+        _passkey_challenges[key] = {'kind': kind, 'rp_id': rp_id, 'origin': origin,
+                                    'ip': ip, 'expires': now + _PASSKEY_CHALLENGE_LIFETIME}
+    session[f'passkey_{kind}_challenge'] = key
+    return challenge
+
+
+def _passkey_take_challenge(kind):
+    """Challenge van deze sessie, eenmalig: (challenge_bytes, entry) of None."""
+    key = session.pop(f'passkey_{kind}_challenge', None)
+    if not isinstance(key, str):
+        return None
+    with _passkey_lock:
+        entry = _passkey_challenges.pop(key, None)
+    if not entry or entry['kind'] != kind or entry['expires'] < time.time():
+        return None
+    return base64url_to_bytes(key), entry
+
+
+def _passkey_json_error(message, code=400):
+    return jsonify({'status': 'error', 'message': message}), code
+
+
+@app.route('/login/passkey/options', methods=['POST'])
+def passkey_login_options():
+    if not HAS_WEBAUTHN:
+        return _passkey_json_error('Passkeys are not available on this server', 404)
+    if _is_rate_limited(request.remote_addr):
+        return _passkey_json_error('Too many login attempts. Try again later.', 429)
+    rp_id, origin = _passkey_rp()
+    if not rp_id:
+        return _passkey_json_error(origin)
+    if not _passkeys_for(rp_id):
+        return _passkey_json_error('No passkeys are registered for this address')
+    challenge = _passkey_new_challenge('login', rp_id, origin)
+    # Geen allowCredentials: alle passkeys zijn discoverable, en zo lekt een
+    # niet-ingelogde bezoeker geen credential-ID's.
+    options = webauthn.generate_authentication_options(
+        rp_id=rp_id, challenge=challenge, timeout=60000,
+        user_verification=UserVerificationRequirement.REQUIRED,
+    )
+    return Response(webauthn.options_to_json(options), mimetype='application/json')
+
+
+@app.route('/login/passkey/verify', methods=['POST'])
+def passkey_login_verify():
+    client_ip = request.remote_addr
+    if not HAS_WEBAUTHN:
+        return _passkey_json_error('Passkeys are not available on this server', 404)
+    if _is_rate_limited(client_ip):
+        return _passkey_json_error('Too many login attempts. Try again later.', 429)
+    taken = _passkey_take_challenge('login')
+    if not taken:
+        return _passkey_json_error('Passkey request expired, please try again')
+    challenge, entry = taken
+
+    credential = _json_body()
+    cred_id = credential.get('id')
+    if not isinstance(cred_id, str) or not cred_id or len(cred_id) > 1024:
+        _record_attempt(client_ip)
+        return _passkey_json_error('Invalid passkey response')
+    stored = next((p for p in _passkeys_for(entry['rp_id'])
+                   if hmac.compare_digest(str(p.get('id', '')).encode(), cred_id.encode())), None)
+    if not stored:
+        _record_attempt(client_ip)
+        if _audit_failed_login_allowed():
+            log_audit('login_failed', {'method': 'passkey', 'reason': 'unknown passkey'})
+        return _passkey_json_error('This passkey is not registered here (anymore)')
+    try:
+        verified = webauthn.verify_authentication_response(
+            credential=credential,
+            expected_challenge=challenge,
+            expected_rp_id=stored['rp_id'],
+            expected_origin=stored['origin'],
+            credential_public_key=base64url_to_bytes(stored['public_key']),
+            credential_current_sign_count=int(stored.get('sign_count') or 0),
+            require_user_verification=True,
+        )
+    except (WebAuthnException, ValueError, TypeError, KeyError) as e:
+        _record_attempt(client_ip)
+        logger.warning('Passkey login failed from %s: %s', client_ip, e)
+        if _audit_failed_login_allowed():
+            log_audit('login_failed', {'method': 'passkey', 'passkey': str(stored.get('name', ''))[:64]})
+        return _passkey_json_error('Passkey verification failed')
+
+    with _config_runtime_lock:
+        stored['sign_count'] = verified.new_sign_count
+        stored['last_used'] = datetime.now().isoformat(timespec='seconds')
+        save_config(CONFIG)
+    _begin_session(USERNAME, 'passkey', {'passkey': stored.get('name', '')})
+    return jsonify({'status': 'ok', 'redirect': url_for('dashboard')})
 
 
 # Een half afgeronde 2FA-login (wachtwoord ok, code nog niet) is maar
@@ -2495,6 +2692,13 @@ def _handle_csrf_error(e):
 # Auth routes
 # ---------------------------------------------------------------------------
 
+def _render_login(show_2fa=False, tfa_method=None):
+    # De passkey-knop alleen op de eerste stap; halverwege een 2FA-login
+    # hoort de gebruiker de code af te maken.
+    return render_template('login.html', show_2fa=show_2fa, tfa_method=tfa_method,
+                           passkey_login=not show_2fa and _passkey_login_available())
+
+
 @app.route('/login', methods=['GET', 'POST'])
 def login():
     show_2fa = False
@@ -2505,7 +2709,7 @@ def login():
         # Rate limiting check
         if _is_rate_limited(client_ip):
             flash('Too many login attempts. Try again later.', 'danger')
-            return render_template('login.html', show_2fa=False)
+            return _render_login(show_2fa=False)
 
         username = request.form.get('username', '')
         password = request.form.get('password', '')
@@ -2523,7 +2727,7 @@ def login():
                 or session.get('2fa_epoch', 0) != _session_epoch()):
             session.clear()
             flash('Login expired, please sign in again', 'danger')
-            return render_template('login.html', show_2fa=False)
+            return _render_login(show_2fa=False)
 
         if session.get('2fa_pending'):
             username = session.get('2fa_username', '')
@@ -2536,7 +2740,7 @@ def login():
                         return _start_session(username, '2fa_totp')
                 _record_attempt(client_ip)
                 flash('Invalid 2FA code', 'danger')
-                return render_template('login.html', show_2fa=True, tfa_method='totp')
+                return _render_login(show_2fa=True, tfa_method='totp')
 
             elif method == 'email':
                 if email_code:
@@ -2545,10 +2749,10 @@ def login():
                         return _start_session(username, '2fa_email')
                     _record_attempt(client_ip)
                     flash(err, 'danger')
-                    return render_template('login.html', show_2fa=True, tfa_method='email')
+                    return _render_login(show_2fa=True, tfa_method='email')
                 _record_attempt(client_ip)
                 flash('Enter the verification code', 'danger')
-                return render_template('login.html', show_2fa=True, tfa_method='email')
+                return _render_login(show_2fa=True, tfa_method='email')
 
         # Beide checks altijd uitvoeren (geen short-circuit) zodat de
         # responstijd niet verraadt of de username bestond. Vergelijk op bytes:
@@ -2577,13 +2781,13 @@ def login():
                                     _email_2fa_code.clear()
                             app.logger.error('Email 2FA send failed: %s', err)
                             flash('Could not send verification email. Check SMTP settings on the server.', 'danger')
-                            return render_template('login.html', show_2fa=False)
+                            return _render_login(show_2fa=False)
                 session['2fa_pending'] = True
                 session['2fa_username'] = username
                 session['2fa_method'] = active_tfa
                 session['2fa_started'] = time.time()
                 session['2fa_epoch'] = _session_epoch()
-                return render_template('login.html', show_2fa=True, tfa_method=active_tfa)
+                return _render_login(show_2fa=True, tfa_method=active_tfa)
 
             return _start_session(username, 'password')
         _record_attempt(client_ip)
@@ -2596,7 +2800,7 @@ def login():
         else:
             logger.warning('Failed login from %s (audit entry suppressed: too many failures)', client_ip)
         flash('Invalid username or password', 'danger')
-    return render_template('login.html', show_2fa=show_2fa, tfa_method=tfa_method)
+    return _render_login(show_2fa=show_2fa, tfa_method=tfa_method)
 
 
 @app.route('/settings/2fa/send-code', methods=['POST'])
@@ -8252,7 +8456,12 @@ def email_notification_preferences():
 @app.route('/settings')
 @login_required
 def settings():
-    return render_template('settings.html', config=CONFIG, has_2fa=HAS_2FA)
+    passkey_rp, passkey_unavailable = (_passkey_rp() if HAS_WEBAUTHN
+                                       else (None, 'Install the webauthn package first'))
+    return render_template('settings.html', config=CONFIG, has_2fa=HAS_2FA,
+                           has_webauthn=HAS_WEBAUTHN, passkeys=_passkey_rows(),
+                           passkey_rp=passkey_rp,
+                           passkey_unavailable=None if passkey_rp else passkey_unavailable)
 
 
 @app.route('/api/services/detect')
@@ -8768,6 +8977,127 @@ def disable_2fa():
 
     log_audit('2fa_disable')
     return jsonify({'status': 'ok', 'message': '2FA disabled'})
+
+
+def _passkey_rows():
+    """Passkeys voor de instellingenpagina, zonder sleutelmateriaal."""
+    current_rp, _ = _passkey_rp() if HAS_WEBAUTHN else (None, None)
+    rows = []
+    for p in _passkeys():
+        if not isinstance(p, dict) or not isinstance(p.get('id'), str):
+            continue
+        rows.append({
+            'id': p['id'],
+            'name': str(p.get('name') or 'Passkey'),
+            'rp_id': str(p.get('rp_id') or ''),
+            'created': str(p.get('created') or ''),
+            'last_used': str(p.get('last_used') or ''),
+            'synced': bool(p.get('backed_up')),
+            'other_host': bool(current_rp) and p.get('rp_id') != current_rp,
+        })
+    return rows
+
+
+@app.route('/settings/passkeys/register/options', methods=['POST'])
+@login_required
+def passkey_register_options():
+    if not HAS_WEBAUTHN:
+        return _passkey_json_error('Install the webauthn package first (pip install -r requirements.txt)', 500)
+    # Wachtwoord opnieuw vragen: wie een open sessie overneemt, mag er geen
+    # eigen passkey (= blijvende toegang) aan kunnen hangen.
+    password = _json_body().get('password', '')
+    if not isinstance(password, str) or not check_password_hash(PASSWORD_HASH, password):
+        return _passkey_json_error('Incorrect password')
+    rp_id, origin = _passkey_rp()
+    if not rp_id:
+        return _passkey_json_error(origin)
+    if len(_passkeys()) >= _PASSKEY_MAX_CREDENTIALS:
+        return _passkey_json_error(f'You can register at most {_PASSKEY_MAX_CREDENTIALS} passkeys')
+    challenge = _passkey_new_challenge('register', rp_id, origin)
+    options = webauthn.generate_registration_options(
+        rp_id=rp_id,
+        rp_name='VPS Manager',
+        user_id=_passkey_user_id(),
+        user_name=USERNAME,
+        user_display_name=f'{USERNAME} ({rp_id})',
+        challenge=challenge,
+        timeout=120000,
+        authenticator_selection=AuthenticatorSelectionCriteria(
+            resident_key=ResidentKeyRequirement.REQUIRED,
+            user_verification=UserVerificationRequirement.REQUIRED,
+        ),
+        # Hetzelfde apparaat niet twee keer registreren
+        exclude_credentials=[PublicKeyCredentialDescriptor(id=base64url_to_bytes(p['id']))
+                             for p in _passkeys_for(rp_id) if isinstance(p.get('id'), str)],
+    )
+    return Response(webauthn.options_to_json(options), mimetype='application/json')
+
+
+@app.route('/settings/passkeys/register/verify', methods=['POST'])
+@login_required
+def passkey_register_verify():
+    if not HAS_WEBAUTHN:
+        return _passkey_json_error('Passkeys are not available on this server', 500)
+    taken = _passkey_take_challenge('register')
+    if not taken:
+        return _passkey_json_error('Passkey request expired, please try again')
+    challenge, entry = taken
+    data = _json_body()
+    credential = data.get('credential')
+    name = _json_str(data, 'name', '')[:64] or 'Passkey'
+    if not isinstance(credential, dict):
+        return _passkey_json_error('Invalid passkey response')
+    try:
+        verified = webauthn.verify_registration_response(
+            credential=credential,
+            expected_challenge=challenge,
+            expected_rp_id=entry['rp_id'],
+            expected_origin=entry['origin'],
+            require_user_verification=True,
+        )
+    except (WebAuthnException, ValueError, TypeError, KeyError) as e:
+        logger.warning('Passkey registration failed: %s', e)
+        return _passkey_json_error('Passkey registration failed')
+
+    cred_id = bytes_to_base64url(verified.credential_id)
+    with _config_runtime_lock:
+        keys = _passkeys()
+        if any(isinstance(p, dict) and p.get('id') == cred_id for p in keys):
+            return _passkey_json_error('This passkey is already registered')
+        if len(keys) >= _PASSKEY_MAX_CREDENTIALS:
+            return _passkey_json_error(f'You can register at most {_PASSKEY_MAX_CREDENTIALS} passkeys')
+        CONFIG['auth']['passkeys'] = keys + [{
+            'id': cred_id,
+            'public_key': bytes_to_base64url(verified.credential_public_key),
+            'sign_count': verified.sign_count,
+            'name': name,
+            'rp_id': entry['rp_id'],
+            'origin': entry['origin'],
+            'created': datetime.now().isoformat(timespec='seconds'),
+            'last_used': None,
+            'backed_up': bool(verified.credential_backed_up),
+        }]
+        save_config(CONFIG)
+    log_audit('passkey_add', {'name': name, 'host': entry['rp_id']})
+    return jsonify({'status': 'ok', 'message': f'Passkey "{name}" added'})
+
+
+@app.route('/settings/passkeys/delete', methods=['POST'])
+@login_required
+def passkey_delete():
+    cred_id = _json_str(_json_body(), 'id', '')
+    with _config_runtime_lock:
+        keys = _passkeys()
+        removed = next((p for p in keys if isinstance(p, dict) and p.get('id') == cred_id), None)
+        if not cred_id or removed is None:
+            return _passkey_json_error('Passkey not found', 404)
+        CONFIG['auth']['passkeys'] = [p for p in keys if p is not removed]
+        save_config(CONFIG)
+    # Sessies op andere apparaten uitloggen, zoals bij een 2FA-wijziging: een
+    # passkey verwijder je meestal omdat een apparaat kwijt of weg is.
+    _bump_session_epoch()
+    log_audit('passkey_remove', {'name': removed.get('name', ''), 'host': removed.get('rp_id', '')})
+    return jsonify({'status': 'ok', 'message': 'Passkey removed'})
 
 
 @app.route('/settings/2fa/email/enable', methods=['POST'])

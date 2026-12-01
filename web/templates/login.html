@@ -1,3 +1,4 @@
+{% from "icons.html" import icon %}
 <!DOCTYPE html>
 <html lang="en" data-theme="dark" data-bs-theme="dark">
 <head>
@@ -28,6 +29,15 @@
                     <div class="alert alert-{{ category }}">{{ message }}</div>
                 {% endfor %}
             {% endwith %}
+
+            {% if passkey_login %}
+            {# Verborgen tot het script ziet dat deze browser passkeys kan gebruiken #}
+            <div class="login-passkey" id="passkeyBlock" hidden>
+                <div class="alert alert-danger" id="passkeyError" role="alert" hidden></div>
+                <button type="button" class="btn-login btn-passkey" id="passkeyBtn">{{ icon('key') }} <span>Sign in with passkey</span></button>
+                <div class="login-divider"><span>or use your password</span></div>
+            </div>
+            {% endif %}
 
             <form method="POST" action="{{ url_for('login') }}">
                 <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
@@ -93,6 +103,34 @@
                     }
                 }, 1000);
             }
+            </script>
+            {% endif %}
+            {% if passkey_login %}
+            <script src="{{ url_for('static', filename='passkeys.js') }}?v={{ asset_v }}"></script>
+            <script>
+            (function () {
+                if (!window.vmPasskey || !vmPasskey.supported()) return;
+                const block = document.getElementById('passkeyBlock');
+                const btn = document.getElementById('passkeyBtn');
+                const label = btn.querySelector('span');
+                const err = document.getElementById('passkeyError');
+                const csrf = {{ csrf_token()|tojson }};
+                block.hidden = false;
+                btn.addEventListener('click', async function () {
+                    btn.disabled = true;
+                    err.hidden = true;
+                    label.textContent = 'Waiting for passkey...';
+                    try {
+                        window.location.assign(await vmPasskey.login(csrf));
+                        return;
+                    } catch (e) {
+                        err.textContent = vmPasskey.friendlyError(e);
+                        err.hidden = false;
+                    }
+                    btn.disabled = false;
+                    label.textContent = 'Sign in with passkey';
+                });
+            })();
             </script>
             {% endif %}
         </main>

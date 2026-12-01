@@ -29,6 +29,10 @@ DATA_DIR="$LOCAL_DIR/data"
 SNAPSHOT_DIR="$LOCAL_DIR/snapshots"
 LOG="${LOG:-$LOCAL_DIR/backup.log}"
 WEBHOOK_URL="${WEBHOOK_URL:-https://your-dashboard-domain/api/backup/webhook}"
+# Optional curl --resolve entry (host:port:address) for a dashboard whose name
+# the NAS cannot look up, e.g. one only reachable over Tailscale while the NAS
+# has no MagicDNS: WEBHOOK_RESOLVE=vps.example.ts.net:443:100.64.0.1
+WEBHOOK_RESOLVE="${WEBHOOK_RESOLVE:-}"
 RETENTION_DAYS="${RETENTION_DAYS:-14}"
 # Always keep at least this many of the newest snapshots, regardless of age
 KEEP_MIN_SNAPSHOTS="${KEEP_MIN_SNAPSHOTS:-3}"
@@ -66,13 +70,20 @@ json_escape() {
     '
 }
 
-webhook_secret_config() {
+curl_config_quote() {
     # curl config syntax: a quoted value, with \ and " escaped; newlines dropped
     local v
-    v=$(printf '%s' "$WEBHOOK_SECRET" | tr -d '\r\n')
+    v=$(printf '%s' "$1" | tr -d '\r\n')
     v=${v//\\/\\\\}
     v=${v//\"/\\\"}
-    printf 'header = "X-Webhook-Secret: %s"\n' "$v"
+    printf '"%s"' "$v"
+}
+
+webhook_curl_config() {
+    printf 'header = %s\n' "$(curl_config_quote "X-Webhook-Secret: $WEBHOOK_SECRET")"
+    if [ -n "$WEBHOOK_RESOLVE" ]; then
+        printf 'resolve = %s\n' "$(curl_config_quote "$WEBHOOK_RESOLVE")"
+    fi
 }
 
 report_status() {
@@ -85,7 +96,7 @@ report_status() {
     # command-line argument, where every local user could read it in `ps`.
     # -K - works on all curl versions (unlike -H @file, which needs >= 7.55).
     # "source" keeps this run apart from the VPS backup on the dashboard.
-    webhook_secret_config | curl -s -K - -X POST "$WEBHOOK_URL" \
+    webhook_curl_config | curl -s -K - -X POST "$WEBHOOK_URL" \
         -H "Content-Type: application/json" \
         -d "{\"status\": \"$status\", \"source\": \"nas\", \"details\": \"$escaped\"}" > /dev/null 2>&1 || true
 }
