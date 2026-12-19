@@ -1,20 +1,19 @@
-# v2.4.1 — Real Client IP and HTTPS Behind the Proxy
+# v2.4.2 — Password Check for 2FA Changes and a Tailscale-Aware Audit
 
-Passkeys can now be added, and the app sees who is really connecting.
+Turning on 2FA now asks for your password, and the security audit no longer counts Tailscale ports as public.
 
 ## Upgrading
 
-Update in the app as usual.
-
-Your reverse proxy must send `X-Forwarded-For` and `X-Forwarded-Proto`. The nginx and Caddy examples in the README do. Is the proxy not on the same server (connecting from another address than `127.0.0.1`)? Set `VPS_MANAGER_TRUSTED_PROXY=<its IP>` in `.env`; otherwise the app keeps working as before, without real client IPs.
+Update in the app as usual. Nothing changes on the server.
 
 ## What's new
 
-**Fix: passkeys could not be added.** Settings said "Passkeys need HTTPS" on an HTTPS dashboard. The web server (waitress) removed the proxy's `X-Forwarded-Proto` header, so the app always thought it was served over plain HTTP.
+**2FA setup asks for your current password.** Adding a passkey, turning off 2FA and changing the password already asked for it; turning on 2FA did not. Someone with a taken-over session could switch 2FA to their own authenticator app or email address and lock you out at your next sign-in. Authenticator setup now asks for the password next to the 6-digit code, email setup before the code is sent.
 
-**Fix: every visitor had IP 127.0.0.1 (since v1.9.0).** The same thing happened to `X-Forwarded-For`. As a result:
-- the login rate limit was shared by all visitors: five wrong passwords from anywhere locked everyone out for five minutes, including you;
-- the audit log showed 127.0.0.1 for everything;
-- the warning before banning your own IP never triggered.
+**Password checks in Settings count towards the login rate limit.** The password asked for passkeys, 2FA and password changes could be guessed without limit from an open session. Five wrong attempts in five minutes now block further attempts from that address, sign-ins included, as on the login page.
 
-Waitress now trusts the reverse proxy on `127.0.0.1`. Direct connections from anywhere else still can't fake these headers.
+**Email 2FA: setup code and sign-in code are kept apart.** Both used the same code slot. A code sent to a new, not yet verified address could complete a pending sign-in, a sign-in code could complete the setup of another address, and starting setup made a sign-in code that had just been sent invalid.
+
+**Security audit: Tailscale ports are no longer "unexpected public ports".** Listeners on the Tailscale interface or on a tailnet address (tailscaled itself, `tailscale serve`) counted as public, so a dashboard served only over Tailscale always got this warning and a lower score. Only the tailnet can reach them.
+
+**File browser: changing ownership no longer follows a swapped-in symlink.** `chown` now runs with `-h`. If a site user replaces the file with a symlink (to `/etc/sudoers`, say) right after the path check, only that link changes owner.

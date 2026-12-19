@@ -461,6 +461,13 @@ Then remove the public server block of the dashboard and its certificate (`sudo 
 
 ## Changelog
 
+### v2.4.2 - Password Check for 2FA Changes and a Tailscale-Aware Audit
+- **2FA setup asks for your current password** - Adding a passkey, turning off 2FA and changing the password already did; turning on 2FA (authenticator app or email) did not, so a taken-over session could switch 2FA to the attacker's own authenticator and lock the owner out at the next sign-in
+- **Password checks in Settings count towards the login rate limit** - The password asked for passkeys, 2FA and password changes could be guessed without limit from an open session; five wrong attempts in five minutes now block further attempts from that address, sign-ins included
+- **Email 2FA: setup code and sign-in code kept apart** - They shared one code slot, so a code sent to a new, unverified address could complete a pending sign-in, a sign-in code could complete the setup of another address, and starting setup invalidated a sign-in code that had just been sent
+- **Security audit: Tailscale ports are not public** - Listeners on the Tailscale interface or a tailnet address (tailscaled, `tailscale serve`) were reported as "unexpected public ports", so a Tailscale-only dashboard always got this warning and a lower score
+- **File browser: `chown -h`** - Changing ownership no longer follows a symlink that a site user swaps in right after the path check
+
 ### v2.4.1 - Real Client IP and HTTPS Behind the Proxy
 - **Fix: passkeys could not be added** - Settings said "Passkeys need HTTPS" on an HTTPS dashboard. Waitress removed the `X-Forwarded-Proto` header of the reverse proxy before the app could read it, so the app always thought it was served over plain HTTP
 - **Fix: every visitor had IP 127.0.0.1 (since v1.9.0)** - Waitress also removed `X-Forwarded-For`. The login rate limit was therefore shared by all visitors: five wrong passwords from anywhere locked everyone out for five minutes, including you. The audit log and the "you are about to ban your own IP" warning had no real IPs either. Waitress now trusts the reverse proxy on `127.0.0.1` (`VPS_MANAGER_TRUSTED_PROXY` for a proxy elsewhere); direct connections still can't fake these headers. The HTTPS referrer check of the CSRF protection stays off, as it effectively was, so proxies that pass a different `Host` keep working

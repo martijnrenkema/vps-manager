@@ -2217,6 +2217,22 @@ def _record_attempt(ip):
         _login_attempts.setdefault(ip, []).append(time.time())
 
 
+def _reauth_error(password, wrong_message='Incorrect password'):
+    """Check the current password before a sensitive settings change.
+
+    Returns None if it is correct, otherwise (message, http_status). Wrong
+    passwords count towards the login rate limit, so a taken-over session
+    can't be used to guess the password through these endpoints.
+    """
+    client_ip = request.remote_addr
+    if _is_rate_limited(client_ip):
+        return 'Too many attempts. Try again later.', 429
+    if not isinstance(password, str) or not check_password_hash(PASSWORD_HASH, password):
+        _record_attempt(client_ip)
+        return wrong_message, 400
+    return None
+
+
 # TOTP replay protection: accept each time step at most once, so an
 # intercepted/observed code cannot be reused within its validity window.
 # In-memory is sufficient: after a restart the window has almost always
@@ -2246,20 +2262,26 @@ def _verify_totp(secret, code):
     return False
 
 
-# Email 2FA code store (single-user app, one code at a time)
-_email_2fa_code = {}  # {'code': str, 'expires': float, 'attempts': int, 'last_sent': float}
+# Email 2FA code stores (single-user app, one code at a time per purpose)
+_email_2fa_code = {}  # login: {'code': str, 'expires': float, 'attempts': int, 'last_sent': float}
+# Code that verifies a new 2FA address in Settings. Kept apart from the login
+# code: otherwise a code sent to a new, unverified address could complete a
+# pending login, a login code could complete the setup of another address,
+# and starting setup would invalidate a login code that was just sent.
+_email_setup_code = {}
 _email_2fa_lock = threading.Lock()
 _EMAIL_CODE_LIFETIME = 600  # 10 minutes
 _EMAIL_CODE_MAX_ATTEMPTS = 5
 _EMAIL_RESEND_COOLDOWN = 60  # seconds between resends
 
 
-def _generate_email_code():
-    """Generate a 6-digit code and store it with expiry"""
+def _generate_email_code(store=None):
+    """Generate a 6-digit code and store it with expiry (default: login store)"""
+    store = _email_2fa_code if store is None else store
     code = str(secrets.SystemRandom().randint(100000, 999999))
     with _email_2fa_lock:
-        _email_2fa_code.clear()
-        _email_2fa_code.update({
+        store.clear()
+        store.update({
             'code': code,
             'expires': time.time() + _EMAIL_CODE_LIFETIME,
             'attempts': 0,
@@ -2268,22 +2290,23 @@ def _generate_email_code():
     return code
 
 
-def _verify_email_code(submitted_code):
-    """Verify email 2FA code. Returns (success, error_message)"""
+def _verify_email_code(submitted_code, store=None):
+    """Verify an email code (default: login store). Returns (success, error_message)"""
+    store = _email_2fa_code if store is None else store
     with _email_2fa_lock:
-        if not _email_2fa_code:
+        if not store:
             return False, 'No code pending, request a new one'
-        if time.time() > _email_2fa_code['expires']:
-            _email_2fa_code.clear()
+        if time.time() > store['expires']:
+            store.clear()
             return False, 'Code expired, request a new one'
-        _email_2fa_code['attempts'] += 1
-        if _email_2fa_code['attempts'] > _EMAIL_CODE_MAX_ATTEMPTS:
-            _email_2fa_code.clear()
+        store['attempts'] += 1
+        if store['attempts'] > _EMAIL_CODE_MAX_ATTEMPTS:
+            store.clear()
             return False, 'Too many attempts, request a new code'
         # Vergelijk op bytes: compare_digest gooit een TypeError (→ HTTP 500)
         # op str-input met niet-ASCII tekens uit het formulier.
-        if hmac.compare_digest(submitted_code.encode('utf-8'), _email_2fa_code['code'].encode()):
-            _email_2fa_code.clear()
+        if hmac.compare_digest(submitted_code.encode('utf-8'), store['code'].encode()):
+            store.clear()
             return True, ''
         return False, 'Invalid code'
 
@@ -5025,7 +5048,9 @@ _EXPECTED_PUBLIC_PORTS = {'22', '80', '443'}
 def _is_loopback_bind(addr):
     """True als een ss-adres (127.0.0.1, [::1], 127.0.0.53%lo,
     [::ffff:127.0.0.1]) alleen lokaal bereikbaar is."""
-    addr = addr.strip('[]').split('%', 1)[0]
+    # Eerst de interface eraf, dan de haken: '[::1]%lo'.strip('[]') laat de
+    # ']' vóór '%' staan.
+    addr = addr.split('%', 1)[0].strip('[]')
     try:
         ip = ipaddress.ip_address(addr)
     except ValueError:
@@ -5033,6 +5058,28 @@ def _is_loopback_bind(addr):
     if getattr(ip, 'ipv4_mapped', None):
         ip = ip.ipv4_mapped
     return ip.is_loopback
+
+
+# Tailscale-adressen: 100.64.0.0/10 (CGNAT, niet routeerbaar op internet) en
+# het vaste IPv6-prefix van Tailscale.
+_TAILNET_NETWORKS = (ipaddress.ip_network('100.64.0.0/10'),
+                     ipaddress.ip_network('fd7a:115c:a1e0::/48'))
+
+
+def _is_tailnet_bind(addr):
+    """True als een ss-adres alleen via Tailscale bereikbaar is:
+    100.112.68.21%tailscale0, [fd7a:115c:a1e0::1]%tailscale0 of een
+    tailnet-adres zonder interface. Zo'n listener (tailscale serve,
+    tailscaled zelf) is niet publiek."""
+    addr, _, iface = addr.partition('%')
+    if iface.startswith('tailscale'):
+        return True
+    try:
+        ip = ipaddress.ip_address(addr.strip('[]'))
+    except ValueError:
+        return False
+    # Een IPv4-adres valt nooit in een IPv6-netwerk en andersom (geen fout)
+    return any(ip in net for net in _TAILNET_NETWORKS)
 
 
 @_ttl_cache(600, stale=3600)
@@ -5196,10 +5243,10 @@ def get_security_audit():
         for p in net.get('ports', []):
             local = p.get('local', '')
             addr = local.rsplit(':', 1)[0] if ':' in local else local
-            # Alles behalve loopback telt als publiek: ook een bind op het
-            # publieke adres van de server (bijv. MariaDB op 212.x.x.x:3306),
-            # niet alleen 0.0.0.0 / [::] / *.
-            if not _is_loopback_bind(addr):
+            # Alles behalve loopback en het tailnet telt als publiek: ook een
+            # bind op het publieke adres van de server (bijv. MariaDB op
+            # 212.x.x.x:3306), niet alleen 0.0.0.0 / [::] / *.
+            if not _is_loopback_bind(addr) and not _is_tailnet_bind(addr):
                 public_ports.setdefault(p.get('port', '?'), p.get('process') or '?')
         # Een verplaatste SSH-poort (sshd -T) is verwacht, niet "onverwacht"
         expected = set(_EXPECTED_PUBLIC_PORTS) | ssh_ports
@@ -8024,7 +8071,10 @@ def files_chown():
         return jsonify({'status': 'error', 'message': 'Invalid group name'}), 400
 
     ownership = f"{owner}:{group}" if group else owner
-    cmd = ['sudo', 'chown']
+    # -h: norm_path is al door realpath gehaald en dus nooit zelf een
+    # symlink. Wordt het vlak na de check vervangen door een symlink (naar
+    # /etc/sudoers), dan verandert chown die link en niet het doel.
+    cmd = ['sudo', 'chown', '-h']
     if recursive:
         cmd.append('-R')
     cmd.extend([ownership, norm_path])
@@ -8884,8 +8934,9 @@ def change_password():
     if not all(isinstance(v, str) for v in (current, new_pass, confirm)):
         return jsonify({'status': 'error', 'message': 'Invalid password value'}), 400
 
-    if not check_password_hash(PASSWORD_HASH, current):
-        return jsonify({'status': 'error', 'message': 'Current password is incorrect'}), 400
+    err = _reauth_error(current, 'Current password is incorrect')
+    if err:
+        return jsonify({'status': 'error', 'message': err[0]}), err[1]
     if len(new_pass) < 8:
         return jsonify({'status': 'error', 'message': 'New password must be at least 8 characters'}), 400
     if new_pass != confirm:
@@ -8950,6 +9001,13 @@ def verify_2fa():
     if not secret:
         return jsonify({'status': 'error', 'message': 'No pending 2FA setup'}), 400
 
+    # Wachtwoord opnieuw vragen, zoals bij een passkey: anders kan wie een
+    # open sessie overneemt 2FA naar een eigen authenticator verzetten en de
+    # eigenaar zo buitensluiten.
+    err = _reauth_error(data.get('password', ''))
+    if err:
+        return jsonify({'status': 'error', 'message': err[0]}), err[1]
+
     totp = pyotp.TOTP(secret)
     if not totp.verify(code, valid_window=1):
         return jsonify({'status': 'error', 'message': 'Invalid code, try again'}), 400
@@ -8970,11 +9028,9 @@ def verify_2fa():
 @app.route('/settings/2fa/disable', methods=['POST'])
 @login_required
 def disable_2fa():
-    data = _json_body()
-    password = data.get('password', '')
-
-    if not isinstance(password, str) or not check_password_hash(PASSWORD_HASH, password):
-        return jsonify({'status': 'error', 'message': 'Incorrect password'}), 400
+    err = _reauth_error(_json_body().get('password', ''))
+    if err:
+        return jsonify({'status': 'error', 'message': err[0]}), err[1]
 
     with _config_runtime_lock:
         CONFIG['auth']['totp_secret'] = None
@@ -9013,9 +9069,9 @@ def passkey_register_options():
         return _passkey_json_error('Install the webauthn package first (pip install -r requirements.txt)', 500)
     # Wachtwoord opnieuw vragen: wie een open sessie overneemt, mag er geen
     # eigen passkey (= blijvende toegang) aan kunnen hangen.
-    password = _json_body().get('password', '')
-    if not isinstance(password, str) or not check_password_hash(PASSWORD_HASH, password):
-        return _passkey_json_error('Incorrect password')
+    err = _reauth_error(_json_body().get('password', ''))
+    if err:
+        return _passkey_json_error(*err)
     rp_id, origin = _passkey_rp()
     if not rp_id:
         return _passkey_json_error(origin)
@@ -9120,8 +9176,12 @@ def enable_email_2fa():
     email = _json_str(data, 'email', '')
     if not email or not re.match(r'^[^@\s]+@[^@\s]+\.[^@\s]+$', email):
         return jsonify({'status': 'error', 'message': 'Invalid email address'}), 400
+    # Wachtwoord vóór het versturen: zie verify_2fa
+    err = _reauth_error(data.get('password', ''))
+    if err:
+        return jsonify({'status': 'error', 'message': err[0]}), err[1]
 
-    code = _generate_email_code()
+    code = _generate_email_code(_email_setup_code)
     ok, err = send_email(
         'VPS Manager - Verify Email 2FA',
         f'Your verification code is: {code}\n\nThis code expires in 10 minutes.',
@@ -9153,7 +9213,7 @@ def verify_email_2fa():
     if not pending_email:
         return jsonify({'status': 'error', 'message': 'No pending email 2FA setup'}), 400
 
-    ok, err = _verify_email_code(code)
+    ok, err = _verify_email_code(code, _email_setup_code)
     if not ok:
         return jsonify({'status': 'error', 'message': err}), 400
 
