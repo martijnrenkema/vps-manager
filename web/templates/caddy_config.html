@@ -312,6 +312,7 @@ document.getElementById('validateModal').addEventListener('click', function(e) {
 });
 
 // Warn on unsaved changes
+window.vpsHasUnsavedEdits = function() { return configChanged; };
 window.addEventListener('beforeunload', function(e) {
     if (configChanged) {
         e.preventDefault();

@@ -127,7 +127,7 @@ async function bulkServiceAction(action, btn) {
         });
         if (!result) return;
         bulkSummaryToast(result, SERVICE_VERBS[action] || action, names.length === 1 ? 'service' : 'services');
-        setTimeout(function() { location.reload(); }, 1500);
+        reloadAfterBulk(result);
     });
 }
 </script>

@@ -113,7 +113,7 @@ function buildChart(history, domains) {
         const colors = theme.cat.length ? theme.cat : ['#38bdf8'];
         const datasets = domains.map(function(domain, i) {
             const points = (history[domain] || [])
-                .map(function(p) { return { x: new Date(p.timestamp).getTime(), y: Number(p.response_ms) || 0 }; })
+                .map(function(p) { return { x: new Date(p.timestamp).getTime(), y: p.status ? Number(p.response_ms) || 0 : null }; })  // null: down, a gap instead of 0 ms
                 .filter(function(p) { return !isNaN(p.x); })
                 .sort(function(a, b) { return a.x - b.x; });
             return {

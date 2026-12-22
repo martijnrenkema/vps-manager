@@ -46,7 +46,6 @@ from flask import (
     after_this_request, Response
 )
 from werkzeug.security import generate_password_hash, check_password_hash
-from werkzeug.utils import secure_filename
 from werkzeug.middleware.proxy_fix import ProxyFix
 from flask_wtf.csrf import CSRFProtect, CSRFError
 from pywebpush import webpush, WebPushException
@@ -112,20 +111,47 @@ def _write_private_file(path, data):
         os.close(fd)
 
 
+def _tighten_secret_file(path):
+    """Zet een bestaand geheim bestand op 0600.
+
+    Vóór v2.0 werden .secret_key en de VAPID-key met de umask-rechten (vaak
+    0644) aangemaakt en dat is nooit bijgewerkt. Returns True als andere
+    gebruikers op de server het bestand tot nu toe konden lezen: leesbaar
+    voor 'other' én elke map erboven voor 'other' te doorlopen."""
+    path = Path(path)
+    try:
+        mode = stat_module.S_IMODE(path.stat().st_mode)
+        if not mode & 0o077:
+            return False
+        exposed = bool(mode & 0o004) and all(
+            p.stat().st_mode & 0o001 for p in path.resolve().parents)
+        os.chmod(path, 0o600)
+        return exposed
+    except OSError:
+        return False
+
+
 app = Flask(__name__)
 
 # Secret key: env var > persisted file > generate and persist
 _secret_key_file = Path(__file__).parent / 'data' / '.secret_key'
 _env_secret = os.environ.get('VPS_MANAGER_SECRET')
+# Wie de key kon lezen (bijv. www-data via een gehackte site) kan zelf een
+# geldige sessie-cookie maken: dan een nieuwe key, iedereen logt opnieuw in.
+_secret_key_exposed = _secret_key_file.exists() and _tighten_secret_file(_secret_key_file)
 if _env_secret:
     app.secret_key = _env_secret
-elif _secret_key_file.exists():
+elif _secret_key_file.exists() and not _secret_key_exposed:
     app.secret_key = _secret_key_file.read_bytes()
 else:
     _secret_key_file.parent.mkdir(exist_ok=True)
     _generated = os.urandom(32)
     _write_private_file(_secret_key_file, _generated)
     app.secret_key = _generated
+    if _secret_key_exposed:
+        logging.getLogger('vps-manager').warning(
+            'data/.secret_key was readable by other users on this server; '
+            'generated a new key, all sessions have to sign in again')
 
 app.config['MAX_CONTENT_LENGTH'] = 100 * 1024 * 1024  # 100MB upload limit
 
@@ -261,7 +287,7 @@ else:
         _write_private_file(_pw_file, _generated_pass)
     except OSError:
         pass
-    logging.warning(
+    logging.getLogger('vps-manager').warning(
         'WARNING: No password configured. Generated temporary password saved to data/.generated_password  '
         'Set VPS_MANAGER_PASS env var or change password in settings.'
     )
@@ -275,6 +301,8 @@ DATA_DIR.mkdir(exist_ok=True)
 
 VAPID_PRIVATE_KEY_PATH = DATA_DIR / 'vapid_private.pem'
 VAPID_PUBLIC_KEY_PATH = DATA_DIR / 'vapid_public.txt'
+if VAPID_PRIVATE_KEY_PATH.exists():
+    _tighten_secret_file(VAPID_PRIVATE_KEY_PATH)
 SUBSCRIPTIONS_PATH = DATA_DIR / 'subscriptions.json'
 NOTIFICATION_LOG_PATH = DATA_DIR / 'notification_log.json'
 NOTIFICATION_HISTORY_PATH = DATA_DIR / 'notification_history.json'
@@ -566,6 +594,7 @@ class _UncachedResult(Exception):
 # paginalaad minutenlang laten wachten. key -> (fallback, opnieuw-vanaf).
 _cache_failures = {}
 _CACHE_FAIL_RETRY = 60
+_CACHE_KEEP_SECONDS = 900
 
 
 def _cache_key_lock(key):
@@ -702,7 +731,11 @@ def _sweep_caches():
     """
     now = time.time()
     with _cache_lock:
-        for key in [k for k, (_, ts, max_age) in _cache_store.items() if now - ts > max_age]:
+        # Minstens _CACHE_KEEP_SECONDS bewaren: na een mislukte meting
+        # (_UncachedResult) is de vorige waarde de terugval. Zonder die marge
+        # was hij hier elke monitorcyclus al weg en "verdwenen" de alerts.
+        for key in [k for k, (_, ts, max_age) in _cache_store.items()
+                    if now - ts > max(max_age, _CACHE_KEEP_SECONDS)]:
             _cache_store.pop(key, None)
             # De per-key lock alleen weggooien als niemand hem vasthoudt: een
             # lopende synchrone berekening zou anders een tweede, parallelle
@@ -872,6 +905,37 @@ def _notify_text(alert):
     aanhoudend hoge waarde niet elk uur opnieuw mailt; pas na herstel plus
     cooldown volgt weer een melding."""
     return alert.get('notify_text') or alert['message']
+
+
+def _already_notified(entry, alert, now, cooldown):
+    """Is deze actieve alert al gemeld volgens zijn log-entry?
+
+    Binnen de cooldown nooit opnieuw. Daarna alleen als de tekst veranderde,
+    of als de alert tussendoor opgelost was (entry['resolved']): dan is dit
+    een nieuwe storing. Zonder dat laatste bleef een site die binnen de
+    cooldown herstelde en weer uitviel, daarna voorgoed ongemeld."""
+    if now - entry.get('ts', 0) < cooldown:
+        return True
+    return entry.get('message') == _notify_text(alert) and not entry.get('resolved')
+
+
+def _prune_dismissed_alerts(alerts, keep_prefixes=()):
+    """Vergeet weggeklikte alerts die niet meer actief zijn; returns wat er
+    nog weggeklikt is.
+
+    Keys zijn stabiel (service_down_nginx), dus anders verbergt één dismiss
+    ook elke volgende storing, ook in de health score. Draait op het
+    dashboard én in de monitor: alleen op het dashboard miste het herstel
+    als niemand de pagina open had."""
+    active_keys = {a.get('key') for a in alerts}
+    with _config_runtime_lock:
+        current = CONFIG.get('dismissed_alerts', [])
+        dismissed = [k for k in current
+                     if k in active_keys or (keep_prefixes and str(k).startswith(keep_prefixes))]
+        if dismissed != current:
+            CONFIG['dismissed_alerts'] = dismissed
+            save_config(CONFIG)
+    return dismissed
 
 
 def _classify_alert(alert):
@@ -1300,6 +1364,7 @@ def _monitor_loop():
     # Wordt False na een cyclus zonder ontvangers, zodat de alerts voor een
     # nieuwe eerste abonnee wél verstuurd worden.
     seed_on_first_cycle = True
+    last_overview = None  # laatste geslaagde meting, zie verderop
     while True:
         cycle_start = time.time()
         try:
@@ -1324,7 +1389,8 @@ def _monitor_loop():
             subs = _load_subscriptions()
             email_prefs_any = any(CONFIG.get('email_notifications', {}).values())
             auto_heal_enabled = CONFIG.get('auto_heal', {}).get('enabled', False)
-            if not subs and not email_prefs_any and not auto_heal_enabled:
+            if (not subs and not email_prefs_any and not auto_heal_enabled
+                    and not CONFIG.get('dismissed_alerts')):
                 seed_on_first_cycle = False
                 time.sleep(_monitor_sleep_seconds())
                 continue
@@ -1355,13 +1421,25 @@ def _monitor_loop():
                 except Exception as e:
                     logger.warning(f"Auto-heal error: {e}")
 
+            # Tijdens een update blijven weggeklikte service-/PM2-alerts staan
+            keep_dismissed = _UPGRADE_HELD_ALERT_PREFIXES if pkg_busy else ()
             if not subs and not email_prefs_any:
                 seed_on_first_cycle = False
+                if CONFIG.get('dismissed_alerts'):
+                    last_overview = get_server_overview() or last_overview
+                    current = get_dashboard_alerts(last_overview, services,
+                                                   get_pm2_processes(), get_ssl_info())
+                    _prune_dismissed_alerts(current + check_ddos_indicators() + check_backup_alerts(),
+                                            keep_dismissed)
                 time.sleep(_monitor_sleep_seconds())
                 continue
 
             # Gather current state - free intermediate data after building alerts
-            data = get_server_overview()
+            # Mislukte meting: verder met de vorige, anders gelden lopende
+            # schijf-/geheugenalerts als opgelost en worden ze straks opnieuw
+            # gemeld
+            data = get_server_overview() or last_overview
+            last_overview = data
             pm2 = get_pm2_processes()
             ssl = get_ssl_info()
             alerts = get_dashboard_alerts(data, services, pm2, ssl)
@@ -1382,6 +1460,8 @@ def _monitor_loop():
 
             # Add backup alerts
             alerts.extend(check_backup_alerts())
+
+            _prune_dismissed_alerts(alerts + held_alerts, keep_dismissed)
 
             # Add app update alert
             alerts.extend(check_app_update_alert())
@@ -1518,9 +1598,7 @@ def _monitor_loop():
                                 should_push = False
                         else:
                             if isinstance(log_entry, dict):
-                                if log_entry.get('message') == _notify_text(alert):
-                                    should_push = False
-                                elif now - log_entry.get('ts', 0) < cooldown:
+                                if _already_notified(log_entry, alert, now, cooldown):
                                     should_push = False
                             elif isinstance(log_entry, (int, float)):
                                 notif_log[alert_key] = {'ts': log_entry, 'message': _notify_text(alert)}
@@ -1534,7 +1612,9 @@ def _monitor_loop():
                             payload = {
                                 'title': 'VPS Manager',
                                 'body': alert['message'],
-                                'tag': category,
+                                # Per alert: met alleen de categorie verving een
+                                # tweede storing stil de melding van de eerste
+                                'tag': alert_key,
                                 'url': alert.get('link') or '/',
                             }
 
@@ -1604,9 +1684,7 @@ def _monitor_loop():
                                     should_email = False
                             else:
                                 if isinstance(email_entry, dict):
-                                    if email_entry.get('message') == _notify_text(alert):
-                                        should_email = False
-                                    elif now - email_entry.get('ts', 0) < cooldown:
+                                    if _already_notified(email_entry, alert, now, cooldown):
                                         should_email = False
                                 elif isinstance(email_entry, (int, float)):
                                     notif_log[email_key] = {'ts': email_entry, 'message': _notify_text(alert)}
@@ -1665,6 +1743,11 @@ def _monitor_loop():
                         ts = entry.get('ts', 0) if isinstance(entry, dict) else entry
                         if now - ts >= cooldown:
                             resolved_keys.append(k)
+                        elif isinstance(entry, dict) and not entry.get('resolved'):
+                            # Komt hij terug, dan is dat een nieuwe storing:
+                            # melden zodra de cooldown voorbij is
+                            entry['resolved'] = True
+                            log_changed = True
                 for k in resolved_keys:
                     del notif_log[k]
                     log_changed = True
@@ -1756,6 +1839,10 @@ def _resolve_app_dir():
     return str(app_parent)
 
 APP_DIR = _resolve_app_dir()
+# Naam van het eigen PM2-proces. PM2 zet die in de omgeving; met alleen de
+# standaardnaam deed de herstart na een update niets op installaties met een
+# andere naam, en bleef de oude code draaien.
+PM2_SELF_NAME = (os.environ.get('name') if 'pm_id' in os.environ else None) or 'vps-manager'
 _Q_APP_DIR = shlex.quote(APP_DIR)  # voor shell-strings (pad met spaties)
 
 
@@ -2752,6 +2839,14 @@ def login():
         if not active_tfa and CONFIG['auth'].get('totp_secret') and HAS_2FA:
             active_tfa = 'totp'
 
+        # Het gewone inlogformulier is verstuurd terwijl er nog een 2FA-stap
+        # openstond (pagina herladen, bijv. na het wisselen naar de
+        # authenticator-app): opnieuw beginnen. Anders gold een juist
+        # wachtwoord als foute 2FA-code en telde het mee voor de blokkade.
+        if session.get('2fa_pending') and 'username' in request.form and 'password' in request.form:
+            for key in ('2fa_pending', '2fa_username', '2fa_method', '2fa_started', '2fa_epoch'):
+                session.pop(key, None)
+
         # If we're in 2FA step, credentials are stored in session
         if session.get('2fa_pending') and (
                 time.time() - session.get('2fa_started', 0) > _2FA_PENDING_LIFETIME
@@ -3305,6 +3400,11 @@ def _check_http_status(domain):
             timeout=10
         )
         status = result.stdout.strip() if result.stdout else '---'
+        # Redirect gevolgd maar het doel faalde (http → https met een
+        # verlopen certificaat): curl geeft dan de 301 van de eerste stap,
+        # en die stond als "in orde" op de Websites-pagina.
+        if result.returncode != 0 and status.startswith('3'):
+            status = '000'
         if status != '000':
             return status
     return status
@@ -3347,7 +3447,7 @@ def get_nginx_sites():
     sites_dir = _nginx_sites_dir('enabled')
     result = run_cmd_safe(["ls", sites_dir + '/'])
     if result.returncode != 0:
-        return []
+        raise _UncachedResult([])
 
     configs = [s.strip() for s in result.stdout.strip().split('\n')
                if s.strip() and s.strip() != 'default']
@@ -3416,7 +3516,9 @@ def get_pm2_processes():
     """Get PM2 process list as structured data"""
     result = run_cmd("pm2 jlist")
     if result.returncode != 0 or not result.stdout.strip():
-        return []
+        # Niet als "geen processen" cachen: een vastgelopen pm2 zou anders de
+        # alerts van gestopte processen stil laten verdwijnen
+        raise _UncachedResult([])
 
     # pm2 print soms waarschuwingen op stdout vóór/na de JSON ("In-memory
     # PM2 is out-of-date", "[PM2] Spawning PM2 daemon"); dan faalde json.loads
@@ -3436,7 +3538,7 @@ def get_pm2_processes():
         idx = out.find('[', idx + 1)
     if not isinstance(processes, list):
         logger.warning('Could not parse `pm2 jlist` output: %s', out[:200])
-        return []
+        raise _UncachedResult([])
 
     try:
         pm2_list = []
@@ -3483,9 +3585,12 @@ def _format_uptime(pm_uptime):
 @_ttl_cache(600, stale=21600)
 def get_ssl_certificates():
     """Get SSL certificate info"""
-    result = run_cmd("sudo certbot certificates 2>/dev/null", timeout=15)
+    # certbot weigert zolang een andere certbot draait (de renew-timer) en
+    # vraagt per certificaat de intrekkingsstatus op; dat mag niet als "geen
+    # certificaten" in de cache komen, want dan vervallen de verloop-alerts.
+    result = run_cmd("sudo certbot certificates 2>/dev/null", timeout=30)
     if result.returncode != 0:
-        return []
+        raise _UncachedResult([])
 
     # Per lineage parsen (Certificate Name → Domains → Expiry Date). Dagen
     # zelf uitrekenen uit de datum: "(INVALID: EXPIRED)" en test-certificaten
@@ -3551,6 +3656,9 @@ def get_services_status():
             installed_units.add(unit)
             if len(parts) > 1 and parts[1].startswith('enabled'):
                 enabled_units.add(unit)
+    if not installed_units:
+        # systemd antwoordt niet (time-out, D-Bus-herstart): onbekend, niet leeg
+        raise _UncachedResult([])
 
     def _installed(svc):
         # Een template-instance (postgresql@16-main) staat in list-unit-files
@@ -4544,7 +4652,7 @@ def get_database_info():
     )
     result = run_cmd(cmd)
     if result.returncode != 0:
-        return []
+        raise _UncachedResult([])
 
     databases = []
     lines = [l for l in result.stdout.strip().split('\n') if l.strip()]
@@ -4567,31 +4675,75 @@ _CRON_SPECIALS = {
 }
 
 
+_CRON_DAY_LABELS = ('Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun')
+
+
 def _cron_to_human(parts):
-    """Convert cron schedule parts to human-readable string"""
+    """Convert cron schedule parts to human-readable string.
+
+    Alleen vormen die exact te omschrijven zijn; al het andere blijft het
+    schema zelf. Een halve omschrijving ("Every 5 minutes" voor
+    '*/5 9-17 * * *') is misleidender dan geen."""
     if len(parts) == 1 and parts[0].lower() in _CRON_SPECIALS:
         return _CRON_SPECIALS[parts[0].lower()]
     if len(parts) < 5:
         return ' '.join(parts)
 
+    raw = ' '.join(parts[:5])
     minute, hour, dom, month, dow = parts[:5]
 
-    # Common patterns
-    if minute == '*' and hour == '*':
-        return "Every minute"
-    if minute.startswith('*/'):
-        return f"Every {minute[2:]} minutes"
-    if hour.startswith('*/'):
-        return f"Every {hour[2:]} hours"
-    if dom == '*' and month == '*' and dow == '*':
-        return f"Daily at {hour.zfill(2)}:{minute.zfill(2)}"
-    if dom == '*' and month == '*' and dow != '*':
-        days_map = {'0': 'Sun', '1': 'Mon', '2': 'Tue', '3': 'Wed', '4': 'Thu', '5': 'Fri', '6': 'Sat', '7': 'Sun'}
-        day_names = ','.join(days_map.get(d.strip(), d.strip()) for d in dow.split(','))
-        return f"{day_names} at {hour.zfill(2)}:{minute.zfill(2)}"
-    if month == '*' and dow == '*':
-        return f"Day {dom} at {hour.zfill(2)}:{minute.zfill(2)}"
-    return f"{minute} {hour} {dom} {month} {dow}"
+    def _is_num(v):
+        return v.isascii() and v.isdigit()
+
+    def _step(v):
+        m = re.fullmatch(r'\*/([1-9]\d*)', v)
+        return int(m.group(1)) if m else None
+
+    def _day(v):
+        v = v.lower()
+        n = int(v) if _is_num(v) else _DOW_NAMES.get(v)
+        return _CRON_DAY_LABELS[n] if n is not None and n <= 7 else None
+
+    # Tijdstip
+    clock = False
+    if minute == '*' or _step(minute):
+        every = _step(minute) or 1
+        when = 'Every minute' if every == 1 else f'Every {every} minutes'
+        if hour != '*':
+            if not re.fullmatch(r'\d+(?:-\d+)?(?:,\d+(?:-\d+)?)*', hour):
+                return raw
+            when += f', hours {hour}'
+    elif not _is_num(minute):
+        return raw
+    elif hour == '*' or _step(hour):
+        every = _step(hour) or 1
+        when = 'Hourly' if every == 1 else f'Every {every} hours'
+        if int(minute):
+            when += f' at :{minute.zfill(2)}'
+    elif all(_is_num(h) for h in hour.split(',')):
+        clock = True
+        when = 'at ' + ', '.join(f'{h.zfill(2)}:{minute.zfill(2)}' for h in hour.split(','))
+    else:
+        return raw
+
+    # Dagen. dom én dow ingevuld betekent bij cron "of": niet samen te vatten
+    if month != '*' or (dom != '*' and dow != '*'):
+        return raw
+    if dow != '*':
+        names = []
+        for part in dow.split(','):
+            days = [_day(d) for d in part.split('-', 1)]
+            if None in days:
+                return raw
+            names.append('-'.join(days))
+        days = ','.join(names)
+    elif dom != '*':
+        if not all(_is_num(d) for d in dom.split(',')):
+            return raw
+        days = f"Day {dom}"
+    else:
+        return f'Daily {when}' if clock else when
+    return f'{days} {when}' if clock else f'{when} ({days})'
 
 
 def _parse_systemd_timers(text):
@@ -4729,8 +4881,13 @@ def get_disk_per_site():
 
 
 def predict_disk_full_days():
-    """Estimate the number of days until / is full, based on a linear fit
-    over the collected metrics history.
+    """Estimate the number of days until / is full, based on the growth
+    between consecutive blocks of the collected metrics history.
+
+    De grootste en de kleinste stap tellen niet mee: één grote upload of
+    backup is een sprong en geen trend, maar trok de vroegere
+    kleinste-kwadratenlijn zo schuin dat 50% → 54% een "disk full in ~8
+    days"-melding gaf.
 
     Returns None when there is not enough data (< ~2h of points or < 6h
     time span), when disk usage is not growing, or when growth is too slow
@@ -4745,24 +4902,23 @@ def predict_disk_full_days():
     if span < 6 * 3600:
         return None
 
-    # Least-squares linear fit: disk% = slope * t + b
-    n = len(pts)
-    t0 = pts[0][0]
-    xs = [t - t0 for t, _ in pts]
-    ys = [d for _, d in pts]
-    sx = sum(xs)
-    sy = sum(ys)
-    sxx = sum(x * x for x in xs)
-    sxy = sum(x * y for x, y in zip(xs, ys))
-    denom = n * sxx - sx * sx
-    if denom == 0:
+    blocks = 10
+    levels = []
+    for i in range(blocks):
+        chunk = pts[len(pts) * i // blocks:len(pts) * (i + 1) // blocks]
+        # Mediaan per blok: een kortstondige piek (tijdelijk bestand) valt weg
+        levels.append((sum(t for t, _ in chunk) / len(chunk),
+                       sorted(d for _, d in chunk)[len(chunk) // 2]))
+    rates = sorted((d2 - d1) / (t2 - t1)
+                   for (t1, d1), (t2, d2) in zip(levels, levels[1:]) if t2 > t1)
+    if len(rates) < 3:
         return None
-    slope = (n * sxy - sx * sy) / denom  # %/second
+    slope = sum(rates[1:-1]) / (len(rates) - 2)  # %/second
     slope_per_day = slope * 86400
     if slope_per_day < 0.1:
         return None
 
-    remaining = 100 - ys[-1]
+    remaining = 100 - pts[-1][1]
     if remaining <= 0:
         return 0.0
     return remaining / slope_per_day
@@ -4906,6 +5062,10 @@ def get_dashboard_alerts(data, services, pm2, ssl):
                 'message': f"Disk / is projected to be full in ~{max(days, 0):.0f} days at the current growth rate",
                 'link': '/disk',
                 'key': 'disk_forecast',
+                # Het aantal dagen schommelt; alleen het zwaarder worden
+                # (warning → error) is opnieuw nieuws
+                'notify_text': 'Disk / is projected to be full within '
+                               + ('3 days' if days <= 3 else '14 days'),
             })
     except Exception:
         logger.debug('Disk forecast failed', exc_info=True)
@@ -4970,6 +5130,7 @@ def check_ddos_indicators():
                 'message': f"High connection count: {total_conn} established",
                 'link': '/firewall',
                 'key': 'high_connections',
+                'notify_text': f"High connection count (> {conn_threshold})",
             })
 
     # SYN_RECV count (SYN flood indicator)
@@ -4983,6 +5144,7 @@ def check_ddos_indicators():
                     'message': f"SYN flood indicator: {syn_count} SYN_RECV",
                     'link': '/firewall',
                     'key': 'syn_flood',
+                    'notify_text': f"SYN flood indicator (> {syn_threshold})",
                 })
         except ValueError:
             pass
@@ -4996,6 +5158,7 @@ def check_ddos_indicators():
                 'message': f"Possible DDoS: {ip_count} connections from {ip_addr}",
                 'link': '/firewall',
                 'key': f"ddos_single_ip_{ip_addr}",
+                'notify_text': f"Possible DDoS (> {single_ip_threshold} connections from {ip_addr})",
             })
 
     return alerts
@@ -5294,15 +5457,19 @@ _uptime_lock = threading.Lock()
 
 @_ttl_cache(10)
 def get_system_processes():
-    """Get top 25 system processes sorted by memory usage"""
-    result = run_cmd("ps aux --sort=-%mem | head -26", timeout=10)
+    """Top 25 system processes by memory ('processes') and by CPU ('by_cpu').
+
+    Twee aparte lijsten: de CPU-weergave sorteerde voorheen alleen de 25
+    grootste geheugengebruikers, dus een proces met veel CPU en weinig
+    geheugen (bijv. een cryptominer) was nergens te zien."""
+    result = run_cmd_safe(['ps', 'aux', '--sort=-%mem'], timeout=10)
     processes = []
-    total = 0
     if result.returncode == 0:
-        lines = result.stdout.strip().split('\n')
-        for line in lines[1:]:  # skip header
+        for line in result.stdout.strip().split('\n')[1:]:  # skip header
             parts = line.split(None, 10)
-            if len(parts) >= 11:
+            if len(parts) < 11 or parts[10] == 'ps aux --sort=-%mem':
+                continue
+            try:
                 processes.append({
                     'user': parts[0],
                     'pid': parts[1],
@@ -5314,13 +5481,11 @@ def get_system_processes():
                     'time': parts[9],
                     'command': parts[10],
                 })
-    count_result = run_cmd("ps aux | wc -l", timeout=5)
-    if count_result.returncode == 0:
-        try:
-            total = int(count_result.stdout.strip()) - 1
-        except ValueError:
-            pass
-    return {'processes': processes, 'total': total}
+            except ValueError:
+                continue
+    return {'processes': processes[:25],
+            'by_cpu': sorted(processes, key=lambda p: p['cpu'], reverse=True)[:25],
+            'total': len(processes)}
 
 
 @_ttl_cache(30)
@@ -5351,18 +5516,21 @@ def get_network_info():
             pass
 
     ports = []
-    result = run_cmd("ss -tlnp", timeout=10)
+    # Zonder root toont ss alleen de eigen processen, dus bleef de kolom leeg
+    # voor nginx, sshd, MariaDB, enz. (en "?" in de security audit).
+    result = run_cmd_safe(['sudo', 'ss', '-tlnp'], timeout=10)
+    if result.returncode != 0:
+        result = run_cmd_safe(['ss', '-tlnp'], timeout=10)
     if result.returncode == 0:
         lines = result.stdout.strip().split('\n')
         for line in lines[1:]:  # skip header
             parts = line.split()
             if len(parts) >= 5:
                 local = parts[3]
-                process = ''
-                if len(parts) >= 6:
-                    m = re.search(r'users:\(\("([^"]+)"', parts[5] if len(parts) > 5 else '')
-                    if m:
-                        process = m.group(1)
+                # Op de hele regel: een procesnaam kan spaties bevatten
+                # ("next-server (v1")
+                m = re.search(r'users:\(\("([^"]+)"', line)
+                process = m.group(1) if m else ''
                 port = local.rsplit(':', 1)[-1] if ':' in local else local
                 ports.append({
                     'local': local,
@@ -5399,7 +5567,9 @@ def _check_site_uptime(domain):
                         'is_up': True,
                     }
             except urllib.error.HTTPError as e:
-                if e.code == 405 and method == 'HEAD':
+                # Ook bij 5xx: veel apps antwoorden met 500/501 op HEAD
+                # terwijl de pagina zelf (GET) gewoon werkt
+                if method == 'HEAD' and (e.code == 405 or e.code >= 500):
                     continue  # Try GET
                 # Got an HTTP response (even if error), site is reachable.
                 # Ook hier de responstijd meten: 0 trok het gemiddelde en de
@@ -5697,15 +5867,8 @@ def dashboard():
     alerts.extend(res['backup'])
     # Re-sort
     alerts.sort(key=lambda a: _SEVERITY_ORDER.get(a['severity'], 99))
-    # Een weggeklikte alert blijft alleen weg zolang hij actief is: keys zijn
-    # stabiel (service_down_nginx), dus anders verborg één dismiss elke
-    # volgende storing van die service voorgoed — ook in de health score.
-    active_keys = {a.get('key') for a in alerts}
-    with _config_runtime_lock:
-        dismissed = [k for k in CONFIG.get('dismissed_alerts', []) if k in active_keys]
-        if dismissed != CONFIG.get('dismissed_alerts', []):
-            CONFIG['dismissed_alerts'] = dismissed
-            save_config(CONFIG)
+    # Een weggeklikte alert blijft alleen weg zolang hij actief is
+    dismissed = _prune_dismissed_alerts(alerts)
     alerts = [a for a in alerts if a.get('key') not in dismissed]
     health = compute_health_score(alerts)
     return render_template('dashboard.html', data=data, services=services, pm2=pm2, ssl=ssl,
@@ -5768,6 +5931,13 @@ def pm2():
 def pm2_restart(name):
     if not is_safe_name(name):
         return jsonify({'status': 'error', 'message': 'Invalid process name'}), 400
+    if name == PM2_SELF_NAME:
+        # Deze herstart stopt ook het proces dat nu antwoordt: eerst
+        # antwoorden en loggen, anders meldt de pagina altijd een fout (502)
+        # en ontbreekt de actie in de audit log.
+        log_audit('pm2_restart', {'process': name})
+        threading.Thread(target=_delayed_restart, daemon=True).start()
+        return jsonify({'status': 'ok', 'message': f"'{name}' is restarting, the dashboard is back in a few seconds"})
     result = run_cmd_safe(["pm2", "restart", name])
     if result.returncode == 0:
         log_audit('pm2_restart', {'process': name})
@@ -5895,6 +6065,31 @@ def services():
     return render_template('services.html', services=svc_list)
 
 
+def _restart_web_server(name):
+    """Herstart nginx/caddy, waar dit antwoord meestal zelf doorheen gaat.
+
+    Daarom eerst antwoorden en dan pas herstarten. Vooraf de config testen:
+    `restart` stopt de draaiende server ook als de nieuwe niet kan starten, en
+    dan zijn alle sites én dit dashboard weg."""
+    validate = validate_nginx if name.startswith('nginx') else validate_caddy
+    ok, output = validate()
+    if not ok:
+        return jsonify({'status': 'error', 'message':
+                        f"'{name}' not restarted, its configuration has an error: {output[-500:]}"}), 400
+    log_audit('service_restart', {'service': name})
+    _set_manually_stopped(name, False)
+
+    def _run():
+        time.sleep(1)
+        result = run_cmd_safe(["sudo", "systemctl", "restart", name], timeout=60)
+        if result.returncode != 0:
+            logger.error("Restart of %s failed: %s", name, result.stderr.strip())
+        _invalidate_cache('get_services_status')
+
+    threading.Thread(target=_run, daemon=True).start()
+    return jsonify({'status': 'ok', 'message': f"'{name}' is restarting"})
+
+
 @app.route('/services/<action>/<name>', methods=['POST'])
 @login_required
 def service_action(action, name):
@@ -5907,6 +6102,8 @@ def service_action(action, name):
     # midden in het onderhoud.
     if action == 'stop':
         _set_manually_stopped(name, True)
+    if action == 'restart' and name in ('nginx', 'nginx.service', 'caddy', 'caddy.service'):
+        return _restart_web_server(name)
     result = run_cmd_safe(["sudo", "systemctl", action, name], timeout=30)
     if result.returncode == 0:
         log_audit(f'service_{action}', {'service': name})
@@ -5928,9 +6125,7 @@ def processes():
     if sort not in ('mem', 'cpu'):
         sort = 'mem'
     data = get_system_processes()
-    proc_list = data['processes']
-    if sort == 'cpu':
-        proc_list = sorted(proc_list, key=lambda p: p['cpu'], reverse=True)
+    proc_list = data['by_cpu'] if sort == 'cpu' else data['processes']
     return render_template('processes.html', processes=proc_list, total=data['total'], sort=sort)
 
 
@@ -5959,11 +6154,33 @@ def network():
     return render_template('network.html', interfaces=data['interfaces'], ports=data['ports'], connections=data['connections'])
 
 
+BACKUP_SCRIPT_PATH = '/usr/local/bin/vps-backup.sh'
+
+
+@_ttl_cache(300)
+def _backup_script_outdated():
+    """Wijkt het geïnstalleerde backupscript af van dat van deze versie?
+
+    De updater vervangt alleen de bestanden in de app-map; het script dat cron
+    draait moet een beheerder zelf opnieuw installeren, en niets wees daarop."""
+    bundled = Path(APP_DIR) / 'web' / 'vps-backup.sh'
+    if not bundled.is_file() or not os.path.exists(BACKUP_SCRIPT_PATH):
+        return False
+    result = run_cmd_safe(['sudo', 'sha256sum', BACKUP_SCRIPT_PATH], timeout=10)
+    if result.returncode != 0 or not result.stdout.strip():
+        raise _UncachedResult(False)
+    try:
+        return result.stdout.split()[0] != hashlib.sha256(bundled.read_bytes()).hexdigest()
+    except OSError:
+        return False
+
+
 @app.route('/backup')
 @login_required
 def backup():
     data = get_backup_status()
-    return render_template('backup.html', data=data)
+    return render_template('backup.html', data=data, script_outdated=_backup_script_outdated(),
+                           app_dir=APP_DIR, installed_script=BACKUP_SCRIPT_PATH)
 
 
 def _tar_skip_protected(base_dir, extra_roots=()):
@@ -6077,9 +6294,6 @@ def backup_download():
             return jsonify({'status': 'error', 'message': 'Could not archive backup directory'}), 500
     return send_file(tmp.name, as_attachment=True, download_name=f"{name}.tar.gz",
                      mimetype='application/gzip')
-
-
-    return jsonify({'status': 'error', 'message': 'Not found'}), 404
 
 
 @app.route('/ssh-logs')
@@ -6374,13 +6588,17 @@ def firewall_unban():
         return jsonify({'status': 'error', 'message': 'Invalid jail name'}), 400
 
     result = run_cmd_safe(['sudo', 'fail2ban-client', 'set', jail, 'unbanip', ip], timeout=15)
-    f2b_ok = result.returncode == 0
     f2b_msg = result.stdout.strip() or result.stderr.strip()
+    # fail2ban meldt het aantal opgeheven bans; '0' = stond niet in deze jail
+    f2b_ok = result.returncode == 0 and f2b_msg != '0'
+    if f2b_msg == '0':
+        f2b_msg = f'{ip} was not banned in {jail}'
 
     # Also remove UFW deny rule (matches the ban flow which adds both)
     ufw_result = run_cmd_safe(['sudo', 'ufw', 'delete', 'deny', 'from', ip], timeout=15)
-    ufw_ok = ufw_result.returncode == 0
     ufw_msg = ufw_result.stdout.strip() or ufw_result.stderr.strip()
+    # ufw geeft ook exit 0 als de regel niet bestond
+    ufw_ok = ufw_result.returncode == 0 and 'non-existent' not in ufw_msg.lower()
     _invalidate_cache('get_banned_ips', 'get_firewall_security')
 
     # Ook als alleen de UFW-regel weg is (bijv. de fail2ban-ban was al
@@ -6392,7 +6610,7 @@ def firewall_unban():
     elif f2b_ok:
         return jsonify({'status': 'ok', 'message': f'{ip} unbanned from {jail} (no UFW rule found or already removed)'})
     elif ufw_ok:
-        return jsonify({'status': 'ok', 'message': f'UFW rule for {ip} removed, but fail2ban unban failed: {f2b_msg}'})
+        return jsonify({'status': 'ok', 'message': f'UFW rule for {ip} removed (fail2ban: {f2b_msg})'})
     return jsonify({'status': 'error', 'message': f'fail2ban: {f2b_msg or "unban failed"}, UFW: {ufw_msg}'}), 500
 
 
@@ -6959,20 +7177,45 @@ def updates():
 _apt_lock = threading.Lock()
 
 
+def _apt_upgrade_summary(output):
+    """Leesbare samenvatting voor de update-historie: aantallen en pakketten.
+
+    De laatste regels van apt-get zijn sinds needrestart altijd "No VM guests
+    are running outdated hypervisor ...", dus de historie vertelde niets over
+    wat er bijgewerkt was. '' als de tellingsregel niet gevonden is."""
+    count = re.search(r'^(\d+) upgraded, (\d+) newly installed.*$', output or '', re.M)
+    if not count:
+        return ''
+    packages = []
+    lines = output.split('\n')
+    for i, line in enumerate(lines):
+        if line.startswith(('The following packages will be upgraded',
+                            'The following NEW packages will be installed')):
+            for sub in lines[i + 1:]:
+                if not sub.startswith(' '):
+                    break
+                packages.extend(sub.split())
+    upgraded, installed = count.group(1), count.group(2)
+    summary = f'{upgraded} upgraded' + (f', {installed} newly installed' if installed != '0' else '')
+    if packages:
+        summary += ': ' + ', '.join(packages[:10]) + (', ...' if len(packages) > 10 else '')
+    return summary
+
+
 @app.route('/updates/install', methods=['POST'])
 @login_required
 def install_updates():
     if not _apt_lock.acquire(blocking=False):
         return jsonify({'status': 'error', 'message': 'Another update operation is already running'}), 409
     try:
-        run_cmd("sudo apt-get update 2>&1", timeout=180)
+        refresh = run_cmd("sudo apt-get update 2>&1", timeout=180)
         # Non-interactief: stdin is /dev/null, dus een conffile-vraag van dpkg
         # liet de upgrade anders mislukken. Bestaande configs blijven staan
         # (confold), nieuwe defaults worden overgenomen waar niets gewijzigd is.
         # Ruime timeout: een SIGTERM midden in dpkg laat "dpkg was interrupted"
         # achter.
         result = run_cmd(
-            "sudo env DEBIAN_FRONTEND=noninteractive apt-get -y --with-new-pkgs "
+            "sudo env DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8 apt-get -y --with-new-pkgs "
             "-o Dpkg::Options::=--force-confdef -o Dpkg::Options::=--force-confold "
             "upgrade 2>&1",
             timeout=1800)
@@ -6981,9 +7224,15 @@ def install_updates():
         # een fout zonder uitleg gemeld werd)
         output = result.stdout or result.stderr
         if result.returncode == 0:
-            log_audit('system_updates_install', {'output': output[-200:]})
-            _save_update_history('manual', 'success', output[-200:])
-            return jsonify({'status': 'ok', 'message': 'Updates installed', 'output': output[-500:]})
+            summary = _apt_upgrade_summary(output) or output[-200:]
+            log_audit('system_updates_install', {'output': summary})
+            _save_update_history('manual', 'success', summary)
+            message = 'Updates installed'
+            if refresh.returncode != 0:
+                # Anders lijkt alles bij terwijl een (defecte) bron niets gaf
+                message += ', but refreshing the package lists failed, so newer updates may be missing'
+                output += '\n\napt-get update:\n' + (refresh.stdout or refresh.stderr)[-300:]
+            return jsonify({'status': 'ok', 'message': message, 'output': output[-800:]})
         log_audit('system_updates_install_failed', {'error': output[-200:]})
         _save_update_history('manual', 'failure', output[-200:])
         return jsonify({'status': 'error', 'message': 'Installation error', 'output': output[-500:]}), 500
@@ -7240,7 +7489,7 @@ def _rollback_update(prev_commit):
 def _delayed_restart(delay=1.5):
     """Restart PM2 process after a delay (so SSE response can flush)"""
     time.sleep(delay)
-    run_cmd_safe(["pm2", "restart", "vps-manager"], timeout=15)
+    run_cmd_safe(["pm2", "restart", PM2_SELF_NAME], timeout=15)
 
 
 def _spawn_update_watchdog(prev_commit):
@@ -7263,7 +7512,7 @@ def _spawn_update_watchdog(prev_commit):
     log_path = str(DATA_DIR / 'update-watchdog.log')
     marker = str(DATA_DIR / '.update_rollback')
     args = ' '.join(shlex.quote(a) for a in
-                    [script, APP_DIR, prev_commit, port, log_path, marker])
+                    [script, APP_DIR, prev_commit, port, log_path, marker, PM2_SELF_NAME])
     # >/dev/null zodat de gespawnde watchdog onze pipes niet openhoudt
     result = run_cmd(f"setsid nohup bash {args} >/dev/null 2>&1 &", timeout=10)
     return result.returncode == 0
@@ -7563,6 +7812,40 @@ def disk():
     return render_template('disk.html', sites=sites, total=total)
 
 
+def _split_shell_segments(cmd):
+    """Splits een commandoregel op |, ||, &, && en ; buiten quotes.
+
+    Binnen quotes zijn het gewone tekens (grep -E "error|warn"). Alleen waar
+    deze lezing zeker gelijk is aan die van de shell; bij ${...} of $'...'
+    (eigen quoting-regels) en niet-gesloten quotes: op elk scheidingsteken
+    splitsen, dus strenger."""
+    strict = re.split(r'\|{1,2}|&{1,2}|;', cmd)
+    if '${' in cmd or "$'" in cmd or '$"' in cmd:
+        return strict
+    segments, current, quote, i = [], [], None, 0
+    while i < len(cmd):
+        c = cmd[i]
+        if c == '\\' and quote != "'":
+            current.append(cmd[i:i + 2])
+            i += 2
+            continue
+        if quote:
+            if c == quote:
+                quote = None
+        elif c in '"\'':
+            quote = c
+        elif c in '|&;':
+            segments.append(''.join(current))
+            current = []
+            i += 1
+            continue
+        current.append(c)
+        i += 1
+    if quote:
+        return strict
+    return segments + [''.join(current)]
+
+
 @app.route('/terminal')
 @login_required
 def terminal():
@@ -7610,8 +7893,7 @@ def terminal_exec():
         return jsonify({'stdout': '', 'stderr': 'Blocked: output redirection not allowed. Use the File Editor to write files.', 'cwd': real_cwd})
 
     # Split on all shell operators: |, ||, &, &&, ;
-    pipe_segments = re.split(r'\|{1,2}|&{1,2}|;', cmd)
-    for segment in pipe_segments:
+    for segment in _split_shell_segments(cmd):
         segment = segment.strip()
         if not segment:
             continue
@@ -7682,7 +7964,11 @@ def terminal_exec():
     # Run the command from the current working directory, then capture new cwd
     # This way cd, pushd, etc. all work naturally
     # cwd is shell-quoted to prevent injection through manipulated session values
-    wrapped = f'cd {shlex.quote(real_cwd)} 2>/dev/null && {{ {cmd} ; }} 2>&1; echo "---CWD---"; pwd'
+    # Newline i.p.v. ';' voor de '}': een commando dat eindigt op ';', '&' of
+    # '# opmerking' gaf anders een syntaxfout.
+    # De nieuwe werkmap gaat via stderr (die van het commando zelf zit in
+    # stdout): zo raakt hij niet vermengd met de uitvoer van een '&'-taak.
+    wrapped = f'cd {shlex.quote(real_cwd)} 2>/dev/null && {{ {cmd}\n}} 2>&1; echo "---CWD---" >&2; pwd >&2'
     result = run_cmd(wrapped, timeout=30, max_output=1024 * 1024)
 
     new_cwd = cwd
@@ -7697,18 +7983,23 @@ def terminal_exec():
     if result.stderr and 'output truncated' in result.stderr:
         output += '\n[output truncated at 1 MB]'
 
-    # Extract the new cwd from the output
-    if '---CWD---' in output:
-        parts = output.rsplit('---CWD---', 1)
-        output = parts[0].rstrip('\n')
-        new_cwd = parts[1].strip()
+    output = output.rstrip('\n')
+
+    # Extract the new cwd
+    error = ''
+    if '---CWD---\n' in result.stderr:
+        new_cwd = result.stderr.rsplit('---CWD---\n', 1)[1].split('\n', 1)[0] or cwd
+    elif not output:
+        # De shell kon de regel niet eens lezen (syntaxfout): er is niets
+        # uitgevoerd, en zonder melding leek het een commando zonder uitvoer
+        error = result.stderr.strip()
 
     # Update session
     session['terminal_cwd'] = new_cwd
 
     return jsonify({
         'stdout': output,
-        'stderr': '',
+        'stderr': error,
         'cwd': new_cwd,
     })
 
@@ -7760,7 +8051,7 @@ def files_list():
     except PermissionError:
         # Fallback: use sudo find for directories we don't have read access to
         result = run_cmd_safe(['sudo', 'find', norm_path, '-maxdepth', '1', '-mindepth', '1',
-                               '-printf', '%f\\t%y\\t%U\\t%s\\t%T@\\t%#m\\n'], timeout=10)
+                               '-printf', '%f\\t%y\\t%u\\t%s\\t%T@\\t%#m\\n'], timeout=10)
         if result.returncode != 0:
             return jsonify({'status': 'error', 'message': 'No read permissions on this directory'}), 403
         entries = None
@@ -7914,6 +8205,43 @@ def files_download():
     return jsonify({'status': 'error', 'message': 'Not found'}), 404
 
 
+def _overwrite_in_place(path, stream, size):
+    """Vervang de inhoud van een bestaand bestand (eigenaar en rechten blijven).
+
+    Reserveert eerst de ruimte en kapt pas aan het eind af: met O_TRUNC vooraf
+    was het bestand al leeg op het moment dat een volle schijf het schrijven
+    liet mislukken, en was de oude inhoud (wp-config.php) weg."""
+    fd = os.open(path, os.O_WRONLY | os.O_NOFOLLOW)
+    with os.fdopen(fd, 'wb') as out:
+        old_size = os.fstat(fd).st_size
+        if size > old_size:
+            try:
+                os.posix_fallocate(fd, 0, size)
+            except OSError:
+                os.ftruncate(fd, old_size)
+                raise
+        shutil.copyfileobj(stream, out, 1024 * 1024)
+        out.flush()
+        os.ftruncate(fd, size)
+
+
+def _upload_filename(raw):
+    """Bestandsnaam van een upload zoals de gebruiker hem heeft, of ''.
+
+    Alleen het laatste padcomponent, zonder stuurtekens. secure_filename()
+    veranderde namen stilletjes: .htaccess werd 'htaccess', __init__.py werd
+    'init__.py' en een Japanse naam verloor alles behalve de extensie."""
+    if not isinstance(raw, str):
+        return ''
+    name = raw.replace('\\', '/').rsplit('/', 1)[-1].strip()
+    if name in ('', '.', '..') or any(ord(c) < 32 or ord(c) == 127 for c in name):
+        return ''
+    try:
+        return name if len(name.encode('utf-8')) <= 255 else ''
+    except UnicodeEncodeError:
+        return ''
+
+
 def _upload_target_dir(path):
     """Gevalideerde doelmap voor een upload: (map, None) of (None, foutresponse)."""
     if not isinstance(path, str) or _path_has_nul(path):
@@ -7931,7 +8259,7 @@ def _upload_target_dir(path):
 def files_upload_check():
     """Welke van de te uploaden namen bestaan al in de doelmap?
 
-    Zelfde naamopschoning als de upload (secure_filename), zodat de pagina
+    Zelfde naamcontrole als de upload (_upload_filename), zodat de pagina
     kan vragen of bestaande bestanden vervangen moeten worden. Antwoordt met
     `exists`: één boolean per opgegeven naam, in dezelfde volgorde."""
     data = _json_body()
@@ -7943,7 +8271,7 @@ def files_upload_check():
         return jsonify({'status': 'error', 'message': 'names must be a list (max 1000)'}), 400
     exists = []
     for name in names:
-        filename = secure_filename(name) if isinstance(name, str) else ''
+        filename = _upload_filename(name)
         exists.append(bool(filename) and os.path.lexists(os.path.join(norm_path, filename)))
     return jsonify({'status': 'ok', 'exists': exists})
 
@@ -7965,10 +8293,13 @@ def files_upload():
     if file.filename == '':
         return jsonify({'status': 'error', 'message': 'No file selected'}), 400
 
-    filename = secure_filename(file.filename)
+    filename = _upload_filename(file.filename)
     if not filename:
         return jsonify({'status': 'error', 'message': 'Invalid filename'}), 400
     dest = os.path.join(norm_path, filename)
+    # Ook het bestand zelf: de map mag, maar de eigen .env/config niet
+    if not is_path_allowed(dest):
+        return jsonify({'status': 'error', 'message': 'Access denied'}), 403
     # Volg geen symlink op de doelnaam: een (bijv. door een gecompromitteerde
     # site geplaatste) symlink zou de upload buiten de toegestane paden laten
     # schrijven.
@@ -7978,23 +8309,28 @@ def files_upload():
         return jsonify({'status': 'error', 'code': 'exists',
                         'message': f"A folder named '{filename}' already exists"}), 409
 
-    # O_EXCL zonder bevestiging: ook een bestand dat ná de controle verscheen
-    # wordt dan niet overschreven.
-    flags = os.O_WRONLY | os.O_CREAT | os.O_NOFOLLOW | (os.O_TRUNC if overwrite else os.O_EXCL)
     try:
-        fd = os.open(dest, flags, 0o644)
+        if overwrite and os.path.isfile(dest):
+            size = file.stream.seek(0, os.SEEK_END)
+            file.stream.seek(0)
+            _overwrite_in_place(dest, file.stream, size)
+        else:
+            # O_EXCL: ook een bestand dat ná de controle verscheen wordt
+            # nooit overschreven
+            fd = os.open(dest, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o644)
+            try:
+                with os.fdopen(fd, 'wb') as out:
+                    file.save(out)
+            except OSError:
+                os.unlink(dest)  # half bestand (schijf vol) niet laten staan
+                raise
     except FileExistsError:
         return jsonify({'status': 'error', 'code': 'exists',
                         'message': f"'{filename}' already exists, not replaced"}), 409
     except OSError as e:
         return jsonify({'status': 'error', 'message': str(e)}), 500
-    try:
-        with os.fdopen(fd, 'wb') as out:
-            file.save(out)
-        log_audit('file_upload', {'path': dest, 'overwrite': overwrite})
-        return jsonify({'status': 'ok', 'message': f"'{filename}' {'replaced' if overwrite else 'uploaded'}"})
-    except OSError as e:
-        return jsonify({'status': 'error', 'message': str(e)}), 500
+    log_audit('file_upload', {'path': dest, 'overwrite': overwrite})
+    return jsonify({'status': 'ok', 'message': f"'{filename}' {'replaced' if overwrite else 'uploaded'}"})
 
 
 @app.route('/files/delete', methods=['POST'])
@@ -8264,7 +8600,10 @@ def push_preferences():
         subs = _load_subscriptions()
         sub = next((s for s in subs if s.get('endpoint') == endpoint), None)
         if not sub:
-            return jsonify({'critical': True, 'warnings': True, 'updates': False, 'security': True, 'ddos': True, 'backup': True, 'app_update': True})
+            # known: False = de server kent dit apparaat niet (meer), dus er
+            # komt niets aan, ook al heeft de browser nog een abonnement
+            return jsonify({'known': False, 'critical': True, 'warnings': True, 'updates': False,
+                            'security': True, 'ddos': True, 'backup': True, 'app_update': True})
 
         return jsonify(sub.get('preferences', {
             'critical': True, 'warnings': True, 'updates': False, 'security': True, 'ddos': True, 'backup': True, 'app_update': True,
@@ -9598,11 +9937,11 @@ def files_save():
         return jsonify({'status': 'error', 'message': 'File not found'}), 404
 
     try:
-        # In-place (behoudt eigenaar/rechten), maar zonder een symlink te volgen
-        # die na de checks op de plek van het bestand gezet is.
-        fd = os.open(norm_path, os.O_WRONLY | os.O_TRUNC | os.O_NOFOLLOW)
-        with os.fdopen(fd, 'w', encoding='utf-8') as f:
-            f.write(content)
+        raw = content.encode('utf-8')
+    except UnicodeEncodeError:
+        return jsonify({'status': 'error', 'message': 'Content contains invalid characters'}), 400
+    try:
+        _overwrite_in_place(norm_path, io.BytesIO(raw), len(raw))
         log_audit('file_save', {'path': norm_path})
         return jsonify({'status': 'ok', 'message': 'File saved'})
     except OSError as e:
@@ -9900,19 +10239,45 @@ def _cron_split_percent(command):
     return cmd, _unescape(rest, '\n')[0]
 
 
+_CRON_ENV_RE = re.compile(r'\s*(["\']?)([A-Za-z_][A-Za-z0-9_]*)\1\s*=\s*(.*?)\s*\Z')
+
+
+def _cron_env(lines):
+    """Omgevingsregels (PATH=..., SHELL=...) uit een crontab als dict.
+
+    cron zet ze voor elke job die eronder staat, zonder $VAR te expanderen;
+    aanhalingstekens om de hele waarde vallen weg."""
+    env = {}
+    for line in lines:
+        m = _CRON_ENV_RE.match(line)
+        if m:
+            value = m.group(3)
+            if len(value) >= 2 and value[0] == value[-1] and value[0] in '"\'':
+                value = value[1:-1]
+            env[m.group(2)] = value
+    return env
+
+
 @app.route('/api/cronjobs/run', methods=['POST'])
 @login_required
 def cronjobs_run():
     """Run a cron job command immediately"""
-    cron_type, _lines, job, error = _cron_request()
+    cron_type, lines, job, error = _cron_request()
     if error:
         return error
     command = job['command']
+    # De PATH=/SHELL=-regels boven de job gelden ook voor "Run now", anders
+    # faalt hier een job die in cron gewoon werkt.
+    env = _cron_env(lines[:job['line_num']])
+    shell = env.get('SHELL') or '/bin/bash'
     # Zoals cron het uitvoert: anders kreeg bash bijv. `date +\%F` letterlijk
     # (met backslash) en liep alles na een '%' als deel van het commando mee.
     shell_cmd, stdin_data = _cron_split_percent(command)
 
-    prefix = ['sudo', 'bash', '-c'] if cron_type == 'root' else ['bash', '-c']
+    prefix = ['sudo'] if cron_type == 'root' else []
+    if env:
+        prefix += ['env'] + [f'{k}={v}' for k, v in env.items()]
+    prefix += [shell, '-c']
     run_result = run_cmd_safe(prefix + [shell_cmd], timeout=120, input=stdin_data)
 
     log_audit('cronjob_run', {'type': cron_type, 'command': command, 'exit_code': run_result.returncode})
@@ -10411,7 +10776,7 @@ def get_caddy_sites():
 
     result = run_cmd_safe(["sudo", "cat", config_file], timeout=10)
     if result.returncode != 0:
-        return []
+        raise _UncachedResult([])
 
     # Auto-add log blocks to sites missing them: alleen bestanden die Caddy
     # daadwerkelijk importeert, één poging per bestandsversie per proces
@@ -10624,7 +10989,9 @@ def get_caddy_certificates():
         ["sudo", "find", cert_dir, "-name", "*.crt"],
         timeout=10
     )
-    if result.returncode != 0 or not result.stdout.strip():
+    if result.returncode != 0:
+        raise _UncachedResult([])
+    if not result.stdout.strip():
         return []
 
     # Per domein het langst geldige certificaat: na een wissel van CA
@@ -10851,6 +11218,16 @@ def _sudo_write_validated(path, content, validate_fn, reload_fn):
     return {'ok': True, 'written': True, 'stage': None, 'message': '', 'output': '', 'code': 200}
 
 
+def _nginx_config_is_active(path):
+    """Laadt nginx dit bestand via de enabled-map (ook onder een andere naam)?"""
+    enabled_dir = _nginx_sites_dir('enabled')
+    try:
+        real = os.path.realpath(path)
+        return any(os.path.realpath(os.path.join(enabled_dir, n)) == real for n in os.listdir(enabled_dir))
+    except OSError:
+        return True  # niet te bepalen: de gewone melding
+
+
 @app.route('/api/nginx/config/save', methods=['POST'])
 @login_required
 def nginx_config_save():
@@ -10881,6 +11258,9 @@ def nginx_config_save():
         _invalidate_cache('get_nginx_sites', 'get_nginx_logs', 'get_all_domains', 'get_uptime_status')
 
     if res['ok']:
+        if config_type == 'available' and not _nginx_config_is_active(path):
+            return jsonify({'status': 'ok', 'message':
+                            'Config saved. This site is not enabled, so nginx has not tested it yet'})
         return jsonify({'status': 'ok', 'message': 'Config saved and nginx reloaded'})
     if res['stage'] == 'validate':
         return jsonify({'status': 'error', 'message': f"Nginx {res['message']}", 'output': res['output']}), 400

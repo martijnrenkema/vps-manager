@@ -155,56 +155,60 @@ const cronHumanMap = {
     '@annually': 'Yearly on 1 January',
 };
 
+// Same rules as _cron_to_human() in app.py, so the preview and the list agree:
+// anything that cannot be described exactly is shown as the schedule itself.
 function simpleHumanCron(schedule) {
-    if (cronHumanMap[schedule]) return cronHumanMap[schedule];
-    const p = schedule.split(' ');
-    if (p.length !== 5) return schedule;
+    const p = schedule.trim().split(/\s+/);
+    if (p.length === 1 && cronHumanMap[p[0].toLowerCase()]) return cronHumanMap[p[0].toLowerCase()];
+    if (p.length < 5) return p.join(' ');
     const [min, hr, dom, mon, dow] = p;
+    const raw = p.slice(0, 5).join(' ');
+    const labels = ['Sun', 'Mon', 'Tue', 'Wed', 'Thu', 'Fri', 'Sat', 'Sun'];
+    const isNum = v => /^\d+$/.test(v);
+    const step = v => { const m = /^\*\/([1-9]\d*)$/.exec(v); return m ? Number(m[1]) : 0; };
+    const day = v => isNum(v) ? labels[Number(v)] : labels.find(l => l.toLowerCase() === v.toLowerCase());
+    const pad = v => v.padStart(2, '0');
 
-    const dayNames = {0:'Sun',1:'Mon',2:'Tue',3:'Wed',4:'Thu',5:'Fri',6:'Sat',7:'Sun'};
-    const monthNames = {1:'Jan',2:'Feb',3:'Mar',4:'Apr',5:'May',6:'Jun',7:'Jul',8:'Aug',9:'Sep',10:'Oct',11:'Nov',12:'Dec'};
-
-    function expandDays(s) {
-        return s.split(',').map(part => {
-            if (part.includes('-')) {
-                const [a, b] = part.split('-');
-                return (dayNames[a] || a) + '-' + (dayNames[b] || b);
-            }
-            return dayNames[part] || part;
-        }).join(', ');
+    let when, clock = false;
+    if (min === '*' || step(min)) {
+        const every = step(min) || 1;
+        when = every === 1 ? 'Every minute' : `Every ${every} minutes`;
+        if (hr !== '*') {
+            if (!/^\d+(-\d+)?(,\d+(-\d+)?)*$/.test(hr)) return raw;
+            when += `, hours ${hr}`;
+        }
+    } else if (!isNum(min)) {
+        return raw;
+    } else if (hr === '*' || step(hr)) {
+        const every = step(hr) || 1;
+        when = every === 1 ? 'Hourly' : `Every ${every} hours`;
+        if (Number(min)) when += ` at :${pad(min)}`;
+    } else if (hr.split(',').every(isNum)) {
+        clock = true;
+        when = 'at ' + hr.split(',').map(h => `${pad(h)}:${pad(min)}`).join(', ');
+    } else {
+        return raw;
     }
 
-    function formatTime(h, m) {
-        if (h.includes('-')) return h + ':' + m.padStart(2, '0') + ' (every hour)';
-        if (h.includes('/')) return 'every ' + h.slice(2) + ' hours at :' + m.padStart(2, '0');
-        return h.padStart(2, '0') + ':' + m.padStart(2, '0');
+    // With both day fields set cron runs when either matches
+    if (mon !== '*' || (dom !== '*' && dow !== '*')) return raw;
+    let days;
+    if (dow !== '*') {
+        const names = [];
+        for (const part of dow.split(',')) {
+            const cut = part.indexOf('-');
+            const ends = (cut < 0 ? [part] : [part.slice(0, cut), part.slice(cut + 1)]).map(day);
+            if (ends.includes(undefined)) return raw;
+            names.push(ends.join('-'));
+        }
+        days = names.join(',');
+    } else if (dom !== '*') {
+        if (!dom.split(',').every(isNum)) return raw;
+        days = `Day ${dom}`;
+    } else {
+        return clock ? `Daily ${when}` : when;
     }
-
-    if (min.startsWith('*/')) return `Every ${min.slice(2)} minutes`;
-    if (hr.startsWith('*/')) return `Every ${hr.slice(2)} hours at :${min.padStart(2,'0')}`;
-
-    // Build time part
-    let time = formatTime(hr, min);
-
-    // Build day part
-    let dayPart = '';
-    if (dow !== '*' && dom === '*') {
-        dayPart = expandDays(dow);
-    } else if (dom !== '*' && dow === '*') {
-        dayPart = `day ${dom} of the month`;
-    } else if (dom === '*' && dow === '*') {
-        dayPart = 'Daily';
-    }
-
-    // Build month part
-    let monthPart = '';
-    if (mon !== '*') {
-        monthPart = mon.split(',').map(m => monthNames[m] || m).join(', ');
-    }
-
-    let result = dayPart ? `${dayPart} at ${time}` : `At ${time}`;
-    if (monthPart) result += ` in ${monthPart}`;
-    return result;
+    return clock ? `${days} ${when}` : `${when} (${days})`;
 }
 
 async function loadCronjobs() {
@@ -498,12 +502,10 @@ function deleteCronJob(type, index, btn) {
 }
 
 // Close dialog on backdrop / escape
-document.getElementById('cronOverlay').addEventListener('click', function(e) {
-    if (e.target === this) closeCronDialog();
-});
+onBackdropClick(document.getElementById('cronOverlay'), closeCronDialog);
 document.addEventListener('keydown', function(e) {
     // defaultPrevented: deze Escape sloot al de bevestiging (app.js); de dialoog blijft dan open
-    if (e.key === 'Escape' && !e.defaultPrevented && document.getElementById('cronOverlay').classList.contains('active') && !isConfirmOpen()) closeCronDialog();
+    if (e.key === 'Escape' && !e.defaultPrevented && document.getElementById('cronOverlay').classList.contains('active') && !isConfirmOpen() && !isPaletteOpen()) closeCronDialog();
 });
 
 loadCronjobs();

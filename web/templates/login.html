@@ -80,15 +80,22 @@
                 btn.disabled = true;
                 btn.style.opacity = '0.5';
                 btn.textContent = 'Sending...';
+                const failed = (message) => {
+                    btn.textContent = message + ' (try again)';
+                    btn.disabled = false;
+                    btn.style.opacity = '1';
+                };
                 try {
                     const res = await fetch('/settings/2fa/send-code', {
                         method: 'POST',
                         headers: {'X-CSRFToken': {{ csrf_token()|tojson }}, 'X-Requested-With': 'XMLHttpRequest'}
                     });
                     const data = await res.json();
-                    btn.textContent = res.ok ? 'Code sent!' : (data.message || 'Error');
+                    if (!res.ok) { failed(data.message || 'Could not send the code'); return; }
+                    btn.textContent = 'Code sent!';
                 } catch(e) {
-                    btn.textContent = 'Error sending';
+                    failed('Could not send the code');
+                    return;
                 }
                 let countdown = 60;
                 const timer = setInterval(() => {

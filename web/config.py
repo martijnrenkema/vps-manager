@@ -157,8 +157,10 @@ def load_config():
                 "config.json is corrupt (%s); falling back to defaults. "
                 "The unreadable file is kept at %s", e, corrupt_path)
         except OSError as e:
-            logging.getLogger('vps-manager').error(
-                "Could not read %s (%s); falling back to defaults", CONFIG_PATH, e)
+            # Niet met defaults verder: dan staat 2FA uit, geldt het wachtwoord
+            # uit .env, en overschrijft de eerste save_config() de echte config.
+            raise SystemExit(f"Could not read {CONFIG_PATH} ({e}). Not starting without it: that would "
+                             "turn off 2FA. Fix the owner/permissions of this file and restart.")
     return defaults
 
 

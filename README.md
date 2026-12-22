@@ -302,12 +302,12 @@ sed "s|APPHOME|$HOME|; s/APPUSER/$(id -un)/; s/APPGROUP/$(id -gn)/" \
 ```
 
 What it backs up:
-- MariaDB dumps for all non-system databases, plus SQLite `.db` files under included sites (`/var/www/<site>/prisma/dev.db` becomes `databases/<site>_prisma_dev_DATE.db`). These are snapshotted with SQLite's backup API as the user that owns the file, so a site that opens its database during the backup is never left with root-owned `-wal`/`-shm` files. A `.db` file that is not SQLite is copied as-is; a failed snapshot is copied as-is too, and the run is reported as incomplete.
+- MariaDB dumps for all non-system databases, including stored procedures, functions and events, plus SQLite `.db` files under included sites (`/var/www/<site>/prisma/dev.db` becomes `databases/<site>_prisma_dev_DATE.db`). These are snapshotted with SQLite's backup API as the user that owns the file, so a site that opens its database during the backup is never left with root-owned `-wal`/`-shm` files. A `.db` file that is not SQLite is copied as-is; a failed snapshot is copied as-is too, and the run is reported as incomplete.
 - Site data from `/var/www`, excluding `html` and the manager's own directory (`vps-manager`) by default — override with `SKIP_DIRS` in `.backup_env`.
-- WordPress `wp-content` uploads/themes/plugins and custom root files, without WordPress core.
-- Node/Python/static site files without rebuildable dependencies such as `node_modules`, `.next`, `venv`, `.git`, caches, logs and bytecode.
-- Nginx/Caddy, Let's Encrypt, cron/systemd/PHP/MySQL/fail2ban/UFW/SSH metadata, plus selected site `.env` and `wp-config.php` files.
-- VPS Manager state (`data/` with `config.json`, secret key, VAPID keys) — these are not in git, so this tarball is the only way to recover 2FA and push subscriptions.
+- WordPress: `wp-content` uploads/themes/plugins, everything else in `wp-content` (`mu-plugins`, `languages`, drop-ins such as `object-cache.php`) in `wp-content-other/`, and all custom files in `custom/`. Not WordPress core in the root of the site, `wp-content/cache` and `upgrade*`, or the archives of backup plugins (`backup*/`, `updraft/`, `ai1wm-backups/`, `wpvividbackups/`).
+- Node/Python/static site files without rebuildable dependencies such as `node_modules`, `.next`, virtualenvs, `.git`, caches (directories named `cache/`, except in `vendor/`, plugins and themes), logs and bytecode. Of a site with a `package.json`, the top-level `coverage/`, `certificates/` and `backups/` are skipped too, and `dist/` and `build/` when there is a `src/` to rebuild them from.
+- The complete `/etc/nginx` or `/etc/caddy`, Let's Encrypt, cron (including the crontabs of root and other users)/systemd/PHP/MySQL/fail2ban/UFW/SSH metadata, plus selected site `.env` and `wp-config.php` files.
+- VPS Manager state (`data/` with `config.json`, secret key, VAPID keys, and the manager's own `.env`) — these are not in git, so this tarball is the only way to recover 2FA and push subscriptions.
 - MariaDB users and grants (`_grants_DATE.sql.gz`), so a restore also brings back the database accounts the sites log in with.
 - A daily checksum manifest covering current-day DB/config files and all mirrored site files.
 - Optionally, apps that live outside `/var/www` (e.g. a self-hosted tool in `/opt`): list their SQLite databases in `EXTRA_SQLITE_DBS` and their config files or directories in `EXTRA_CONFIG_PATHS` (space-separated absolute paths in `.backup_env`). Each database is snapshotted with SQLite's backup API as the user that owns the file, checked with `PRAGMA integrity_check` and stored as `databases/<path>_DATE.sqlite.gz`, where `<path>` is the full path with `/` replaced by `_`, file name and extension included (`/opt/bugsink/data/db.sqlite3` becomes `databases/opt_bugsink_data_db.sqlite3_DATE.sqlite.gz`); the config paths go into `configs/extra_DATE.tar.gz`. A relative path, a missing path, two entries that map to the same backup name, or a failed snapshot does not stop the run: that entry is skipped and the run is reported as incomplete.
@@ -327,7 +327,11 @@ SKIP_DIRS="html vps.example.com"
 MANAGER_DATA_DIR=/var/www/vps.example.com/data
 ```
 
-If the `mysql` client is installed but listing the databases fails (MariaDB down, no credentials in `/root/.my.cnf`), the backup is reported as failed instead of succeeding with 0 dumps. Set `MYSQL_BACKUP=no` in `.backup_env` on hosts that only have the client installed.
+If listing the databases fails (MariaDB down, no credentials in `/root/.my.cnf`) or a local server has no client installed, the backup is reported as failed instead of succeeding with 0 dumps. Set `MYSQL_BACKUP=no` in `.backup_env` on hosts whose databases should not be dumped.
+
+A problem with one database or site does not stop the run: everything else is still backed up, and the run is reported as incomplete with the reason. As long as a database cannot be dumped, its older dumps are kept, whatever `RETENTION_DAYS` says.
+
+**After updating VPS Manager:** the updater does not replace `/usr/local/bin/vps-backup.sh` or the script on your NAS. The Backup page tells you when the installed script on the VPS differs from the one in this version; run the `install` command above again to update it. Your settings in `.backup_env` are kept.
 
 Backup files are not world-readable: site mirrors (which include each site's `.env`) are `640` with group = the primary group of `BACKUP_READ_USER` (root if unset); database dumps and configs are `640`, owned by `BACKUP_READ_USER`. Directories stay `755` so the dashboard can show backup sizes. When the NAS pulls as a non-root SSH user, set `BACKUP_READ_USER` to that user in `.backup_env` and make sure its primary group is not shared with other users.
 
@@ -356,7 +360,7 @@ Configure Synology Task Scheduler to run:
 The NAS script:
 - Pulls `/var/backups/vps/` to `/volume1/Backup/vps/data/`. If `BACKUP_DIR` on the VPS is somewhere else, set `REMOTE_DIR` to that path in the NAS `.backup_env`; `LOCAL_DIR` changes the NAS side.
 - Uses a lock file to prevent overlapping runs.
-- Verifies the latest checksum manifest and reports failure if any checksum fails.
+- Verifies the latest checksum manifest. If a checksum fails it pulls once more with `--checksum`, which repairs a file that got damaged on the NAS, and reports failure if it still does not match.
 - Creates daily hard-link snapshots in `/volume1/Backup/vps/snapshots/YYYYMMDD`.
 - Keeps snapshots for 14 days by default (`RETENTION_DAYS=14`), but always keeps the newest 3 (`KEEP_MIN_SNAPSHOTS=3`), so a long VPS outage never prunes every snapshot.
 - Reports failure when the newest VPS checksum manifest is older than 8 days (`MAX_BACKUP_AGE_DAYS=8`, `0` disables), i.e. the VPS backup itself stopped running. The default tolerates a weekly VPS backup schedule; with the daily default cron job you can tighten it to `MAX_BACKUP_AGE_DAYS=2` in the NAS `.backup_env`.
@@ -373,12 +377,12 @@ sha256sum -c checksums_YYYYMMDD.sha256
 
 Restore order:
 1. Reinstall base OS packages, Nginx/Caddy, MariaDB/PHP/Node/Python as needed.
-2. Restore `/etc` web/system config from `configs/*_YYYYMMDD.tar.gz`.
-3. Restore site files from `sites/<site>/`.
+2. Restore `/etc` web/system config from `configs/*_YYYYMMDD.tar.gz` (`nginx_*` unpacks into `/etc/nginx`, `system_*` into `/`). Crontabs are in `system_*` under `var/spool/cron/crontabs/`; they must be owned by their user, group `crontab`, mode `600`.
+3. Restore site files from `sites/<site>/`. For WordPress: install the same core version, then put `custom/` in the site root, `wp-content-uploads/`, `-themes/` and `-plugins/` in the matching `wp-content` folders and the contents of `wp-content-other/` in `wp-content/`. Set the owner again: the mirror does not keep file modes.
 4. Restore `.env` / `wp-config.php` from `configs/`.
 5. Restore MariaDB: per database `mysql -e "CREATE DATABASE IF NOT EXISTS <db>"` and `gunzip -c databases/<db>_YYYYMMDD.sql.gz | mysql <db>` (the dumps contain no `CREATE DATABASE`/`USE`). Then restore users and grants with `gunzip -c databases/_grants_YYYYMMDD.sql.gz | mysql --force` (`--force` skips accounts that already exist, such as `root`).
 6. Restore SQLite `.db` files to their original paths and fix ownership. Databases from `EXTRA_SQLITE_DBS` are gzipped and named after their full original path (`gunzip -c databases/opt_bugsink_data_db.sqlite3_YYYYMMDD.sqlite.gz > /opt/bugsink/data/db.sqlite3`, with the app stopped, and remove any leftover `-wal`/`-shm` files next to it; backups made before this naming have the extension stripped, e.g. `opt_bugsink_data_db_YYYYMMDD.sqlite.gz`); the original paths are listed in `configs/manifest_YYYYMMDD.txt` and their config files are in `configs/extra_YYYYMMDD.tar.gz` (`tar xzf ... -C /`).
-7. Restore the VPS Manager `data/` directory from `configs/vps-manager-data_YYYYMMDD.tar.gz` (2FA, secret key, VAPID keys, settings).
+7. Restore the VPS Manager `data/` directory from `configs/vps-manager-data_YYYYMMDD.tar.gz` (2FA, secret key, VAPID keys, settings, and the manager's `.env` next to it).
 8. Restart services/PM2 and verify HTTP, database login and SSL.
 
 ## Dependencies
@@ -460,6 +464,27 @@ Then remove the public server block of the dashboard and its certificate (`sudo 
 - Passkeys belong to a hostname: add them on the `ts.net` address.
 
 ## Changelog
+
+### v2.4.3 - Complete Backups and Missed Alerts
+- **Backup script: files that were silently left out** (reinstall `vps-backup.sh`, see Backup setup) - WordPress `mu-plugins`, `languages` and drop-ins; an `index.php` or a second WordPress in a subdirectory; WordPress with `wp-config.php` one level above the web root; `cache/` source directories of Composer packages, plugins and themes; `dist/`/`build/` of a Node app deployed without source; stored procedures, functions and events; the crontabs of root and other users; everything in `/etc/nginx` except `sites-available` and `conf.d`; site directories, `MANAGER_DATA_DIR` and `EXTRA_CONFIG_PATHS` that are a symlink; the manager's own `.env`
+- **Backup script: one problem no longer stops the rest** - A view on a dropped table or one unreadable directory ended the run, so later databases, configs and sites were skipped. The run now continues and is reported as incomplete with the reason; older dumps of a database that cannot be dumped are kept. Also works with only the `mariadb`/`mariadb-dump` client names, and a missing client on a server with a local database is reported
+- **Backup scripts cannot hang** - A locked SQLite database or a dashboard that never answered kept the lock forever, so no later backup ran. Both have a time limit now, a run that is still busy after 6 hours is reported, and a failed webhook call is logged
+- **NAS pull repairs damaged files** - A file damaged on the NAS with the same size and date was never replaced, so every later pull failed. It is now pulled again with `--checksum`
+- **Backup page: outdated script notice** - Shows when the installed `/usr/local/bin/vps-backup.sh` differs from the one in this version
+- **Alerts: a second outage was never reported** - A site or service that recovered and failed again within the cooldown (1 hour) stayed silent for as long as that second outage lasted
+- **Alerts: a failed measurement no longer counts as "all fine"** - When `pm2`, `certbot`, MySQL or systemd did not answer, their list was cached as empty and running alerts disappeared
+- **Alerts: dismissed ones come back** - A dismissed alert that recovered and returned while nobody had the dashboard open stayed hidden
+- **Alerts: push notifications no longer replace each other** - A second critical alert silently overwrote the first; connection and disk forecast alerts are not re-sent for every changed number; one large upload no longer gives a "disk full in N days" warning
+- **Config editor on phones** - The text you saw and the text you edited had different font sizes, so a tap ended up on another line, further off with every line
+- **File editor** - Saving on a full disk emptied the file; unsaved changes were lost when the session expired, when leaving the page and with Escape in the command palette; Windows line endings are kept
+- **Uploads keep their name** - `.htaccess` became `htaccess`, `__init__.py` became `init__.py`
+- **Restarting the panel, nginx or Caddy from the panel** - Always ended in an error message; it now answers first. nginx and Caddy are only restarted when their configuration is valid
+- **2FA: signing in again during the code step** - A correct password counted as a wrong code and towards the login rate limit
+- **Notification settings** - Saving after a failed load switched all email alerts off; a device the server no longer knows is no longer shown as enabled
+- **Security** - `.secret_key` and the VAPID key get mode `600`. If other users on the server could read `.secret_key`, a new one is made and everyone signs in again. An unreadable `config.json` stops the app instead of starting it without 2FA
+- **Terminal** - Commands ending in `;`, `&` or a comment gave no output, syntax errors are shown, and `|`, `;` and `&` inside quotes are allowed
+- **Pages** - Cron descriptions (`30 * * * *` was "Daily at 0*:30"), CPU list based on all processes, process names on the Network page, owner names in directories that need sudo, readable update history, sites that answer HEAD with an error are no longer "down", a redirect to a dead HTTPS site is no longer "301", unban says whether a UFW rule was removed, cron "Run now" uses `PATH=`/`SHELL=` from the crontab, dialogs stay open when a text selection ends outside them
+- **PM2 process with another name** - Updates and rollbacks restart the process the app really runs in, instead of always `vps-manager`
 
 ### v2.4.2 - Password Check for 2FA Changes and a Tailscale-Aware Audit
 - **2FA setup asks for your current password** - Adding a passkey, turning off 2FA and changing the password already did; turning on 2FA (authenticator app or email) did not, so a taken-over session could switch 2FA to the attacker's own authenticator and lock the owner out at the next sign-in

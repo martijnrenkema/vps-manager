@@ -4294,10 +4294,6 @@ a.quick-item:hover {
         gap: 6px;
     }
 
-    .nginx-editor-main .editor-textarea {
-        font-size: 11.5px;
-    }
-
     .cron-entry {
         flex-direction: column;
         gap: 6px;
