@@ -293,7 +293,7 @@ function renderFiles(data) {
         const tr = document.createElement('tr');
         tr.className = 'file-row';
         tr.ondblclick = () => loadDir(data.parent);
-        tr.innerHTML = `<td class="file-icon">${dirIcon}</td><td></td><td>-</td><td>-</td><td>-</td><td></td>`;
+        tr.innerHTML = `<td class="file-icon">${dirIcon}</td><td></td><td>-</td><td class="hide-sm">-</td><td class="hide-sm">-</td><td></td>`;
         const link = document.createElement('a');
         link.href = '#';
         link.className = 'file-link';
@@ -951,6 +951,16 @@ let editorChanged = false;
 // pending read can never write an empty/stale buffer over the file.
 let editorLoaded = false;
 let editorSeq = 0;
+// A textarea only holds \n; remember what the file uses and write that back.
+let editorEol = '\n';
+
+window.vpsHasUnsavedEdits = function() { return editorChanged; };
+window.addEventListener('beforeunload', function(e) {
+    if (editorChanged) {
+        e.preventDefault();
+        e.returnValue = '';
+    }
+});
 
 function setEditorWritable(ok) {
     editorLoaded = ok;
@@ -987,6 +997,7 @@ async function openEditor(path) {
         const data = await res.json();
         if (seq !== editorSeq) return; // closed or another file opened meanwhile
         if (res.ok && data.status === 'ok' && typeof data.content === 'string') {
+            editorEol = data.content.includes('\r\n') && !/(^|[^\r])\n/.test(data.content) ? '\r\n' : '\n';
             textarea.value = data.content;
             updateEditorLineNumbers();
             const writable = !!data.writable;
@@ -1026,7 +1037,7 @@ async function saveEditor() {
         const res = await fetch('/files/save', {
             method: 'POST',
             headers: {'Content-Type': 'application/json', 'X-CSRFToken': csrfToken},
-            body: JSON.stringify({path: editorPath, content})
+            body: JSON.stringify({path: editorPath, content: editorEol === '\n' ? content : content.replace(/\n/g, editorEol)})
         });
         const data = await res.json();
         const same = seq === editorSeq;
@@ -1086,14 +1097,11 @@ document.getElementById('editorTextarea').addEventListener('keydown', function(e
 });
 
 // Close overlays on backdrop click / escape
-document.getElementById('mkdirOverlay').addEventListener('click', function(e) {
-    if (e.target === this) closeMkdir();
-});
-document.getElementById('permsOverlay').addEventListener('click', function(e) {
-    if (e.target === this) closePerms();
-});
+onBackdropClick(document.getElementById('mkdirOverlay'), closeMkdir);
+onBackdropClick(document.getElementById('permsOverlay'), closePerms);
 document.addEventListener('keydown', function(e) {
-    if (e.key === 'Escape') {
+    // Not when this Escape closes the command palette or a confirm dialog
+    if (e.key === 'Escape' && !e.defaultPrevented && !isConfirmOpen() && !isPaletteOpen()) {
         if (document.getElementById('editorOverlay').style.display === 'flex') {
             closeEditor();
         } else {

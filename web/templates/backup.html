@@ -4,6 +4,14 @@
 {% block page_title %}Backup Status{% endblock %}
 
 {% block content %}
+{% if script_outdated %}
+<div class="alert alert-warning" style="margin-bottom:16px">
+    <strong>The installed backup script differs from the one in this version.</strong>
+    Updating VPS Manager does not replace <code>{{ installed_script }}</code>. Install the new one on the server
+    (settings in <code>.backup_env</code> are kept):
+    <pre style="margin:8px 0 0;overflow-x:auto;max-width:100%">sudo install -m 750 {{ app_dir }}/web/vps-backup.sh {{ installed_script }}</pre>
+</div>
+{% endif %}
 <!-- Status Overview -->
 <div class="card">
     <div class="card-header">{{ icon('activity') }} Backup Health <span class="tooltip-icon" data-bs-toggle="tooltip" title="The VPS backup and the NAS pull are tracked separately, so a successful NAS pull cannot hide a failed VPS backup (or the other way round).">?</span></div>

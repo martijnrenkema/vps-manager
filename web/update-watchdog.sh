@@ -15,6 +15,7 @@ APP_DIR="${1:?usage: update-watchdog.sh APP_DIR PREV_COMMIT [PORT] [LOG] [MARKER
 PREV_COMMIT="${2:?missing previous commit}"
 PORT="${3:-${VPS_MANAGER_PORT:-5050}}"
 LOG="${4:-/tmp/vps-manager-watchdog.log}"
+PM2_NAME="${6:-vps-manager}"
 MARKER="${5:-}"
 
 # Probe the address the app actually binds to. A wildcard/empty bind is
@@ -113,7 +114,7 @@ if [ -n "$MARKER" ]; then
 fi
 
 # 8>&- : if pm2 has to (re)spawn its daemon, it must not inherit the lock fd
-if ! pm2 restart vps-manager >> "$LOG" 2>&1 8>&-; then
+if ! pm2 restart "$PM2_NAME" >> "$LOG" 2>&1 8>&-; then
     log "rollback: pm2 restart failed"
 fi
 

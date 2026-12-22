@@ -117,6 +117,8 @@ self.addEventListener('push', (event) => {
         // icon showed up as a plain white square
         badge: '/static/badge-96.png',
         tag: data.tag || 'general',
+        // Same tag = the same alert again: replace it, but do alert the user
+        renotify: true,
         data: { url: data.url || '/' },
         vibrate: [200, 100, 200],
     };

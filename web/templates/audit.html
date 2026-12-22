@@ -18,7 +18,7 @@
         <button type="button" class="filter-btn" data-filter="nginx_,caddy_" onclick="filterAction(this, this.dataset.filter)">{{ 'Caddy' if web_server == 'caddy' else 'Nginx' }}</button>
     </div>
     <div class="btn-group">
-        <input type="text" class="form-control form-control-sm" id="auditSearch" placeholder="Search…" aria-label="Search audit log" style="width:200px" oninput="renderAuditLog()">
+        <input type="text" class="form-control form-control-sm" id="auditSearch" placeholder="Search…" aria-label="Search audit log" style="width:200px" oninput="currentPage = 1; renderAuditLog()">
         <button type="button" class="btn btn-sm btn-ghost btn-red" onclick="clearAuditLog()">Clear log…</button>
     </div>
 </div>

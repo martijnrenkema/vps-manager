@@ -609,6 +609,7 @@
                     if (res.ok) {
                         showToast(data.message, 'success');
                         loadBannedIps();
+                        refreshUfwTable();  // unban also removes the UFW rule
                     } else {
                         showToast(data.message || 'Unban failed', 'error');
                     }
@@ -740,6 +741,7 @@
     async function doSaveWhitelist() {
         const btn = document.getElementById('saveWhitelistBtn');
         btn.disabled = true;
+        const sent = JSON.stringify(whitelistIps);
         try {
             const res = await fetch('/firewall/whitelist', {
                 method: 'POST',
@@ -749,7 +751,8 @@
             const data = await res.json();
             if (res.ok) {
                 showToast(data.message, 'success');
-                setWhitelistDirty(false);
+                // Changed while saving? Then the newest change is not saved yet
+                setWhitelistDirty(JSON.stringify(whitelistIps) !== sent);
             } else {
                 showToast(data.message || 'Save failed', 'error');
             }

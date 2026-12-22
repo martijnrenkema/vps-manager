@@ -11,6 +11,24 @@
 const VPS = window.VPS_CONFIG || {};
 const csrfToken = (document.querySelector('meta[name="csrf-token"]') || {}).content || '';
 
+/* Editor pages set window.vpsHasUnsavedEdits to a function. */
+function hasUnsavedEdits() {
+    return typeof window.vpsHasUnsavedEdits === 'function' && !!window.vpsHasUnsavedEdits();
+}
+
+/* Close a dialog on a click on its backdrop. Only when the press started there
+ * too: selecting text and releasing the button outside the dialog also gives a
+ * click event on the backdrop. */
+function onBackdropClick(overlay, close) {
+    if (!overlay) return;
+    let pressed = false;
+    overlay.addEventListener('mousedown', function (e) { pressed = e.target === overlay; });
+    overlay.addEventListener('click', function (e) {
+        if (e.target === overlay && pressed) close();
+        pressed = false;
+    });
+}
+
 /* ------------------------------------------------------------------------ *
  * Global fetch wrapper
  *  - same-origin requests get X-Requested-With (so the server answers 401 JSON
@@ -24,6 +42,7 @@ const csrfToken = (document.querySelector('meta[name="csrf-token"]') || {}).cont
     const nativeFetch = window.fetch.bind(window);
     let redirecting = false;
     let csrfToastShown = false;
+    let loginToastShown = false;
 
     function isSameOrigin(input) {
         try {
@@ -57,7 +76,17 @@ const csrfToken = (document.querySelector('meta[name="csrf-token"]') || {}).cont
             if (ct.indexOf('application/json') !== -1) {
                 try {
                     const data = await res.clone().json();
-                    if (res.status === 401 && data && data.login_url && !redirecting) {
+                    if (res.status === 401 && data && data.login_url && hasUnsavedEdits()) {
+                        // Redirecting now would throw away what was typed
+                        if (!loginToastShown) {
+                            loginToastShown = true;
+                            showToast('Your session has ended and nothing was saved. Copy your changes before you log in again.', 'error', {
+                                duration: 60000,
+                                action: { label: 'Log in', onClick: function () { location.href = data.login_url; } },
+                                onClose: function () { loginToastShown = false; },
+                            });
+                        }
+                    } else if (res.status === 401 && data && data.login_url && !redirecting) {
                         redirecting = true;
                         showToast('Your session has ended. Redirecting to login…', 'warning');
                         setTimeout(function () { location.href = data.login_url; }, 600);
@@ -342,6 +371,9 @@ function startVisiblePolling(fn, intervalMs, opts) {
  * Returns {ok:[], failed:[], errors:{item: server message}}. */
 async function runBulkRequests(items, urlFor) {
     const result = { ok: [], failed: [], errors: {} };
+    // The panel itself and its web server last: restarting them breaks the
+    // connection the other requests still need.
+    items = items.filter(function (n) { return !isPanelCritical(n); }).concat(items.filter(isPanelCritical));
     for (let i = 0; i < items.length; i++) {
         let reason = '';
         const data = await apiCall(urlFor(items[i]), 'POST', null, {
@@ -358,6 +390,13 @@ async function runBulkRequests(items, urlFor) {
         }
     }
     return result;
+}
+
+/* Reload after a bulk action: later when the panel itself is restarting, and
+ * late enough to read the reason when something failed. */
+function reloadAfterBulk(result) {
+    const wait = result.failed.length ? 10000 : (result.ok.some(isPanelCritical) ? 6000 : 1500);
+    setTimeout(function () { location.reload(); }, wait);
 }
 
 function bulkSummaryToast(result, verb, noun) {
@@ -1167,6 +1206,11 @@ function openCmdPalette() {
     filterCmd('');
 }
 
+function isPaletteOpen() {
+    const p = document.getElementById('cmdPalette');
+    return !!(p && p.classList.contains('active'));
+}
+
 function closeCmdPalette() {
     document.getElementById('cmdPalette').classList.remove('active');
 }
@@ -1278,11 +1322,11 @@ function isInternalNavigation(a, e) {
 
     const logModal = document.getElementById('logModal');
     if (logModal) {
-        logModal.addEventListener('click', function (e) { if (e.target === this) closeLogModal(); });
+        onBackdropClick(logModal, closeLogModal);
     }
     const confirmOverlay = document.getElementById('confirmOverlay');
     if (confirmOverlay) {
-        confirmOverlay.addEventListener('click', function (e) { if (e.target === this) closeConfirm(); });
+        onBackdropClick(confirmOverlay, closeConfirm);
     }
 
     const cmdInput = document.getElementById('cmdInput');
@@ -1321,7 +1365,7 @@ function isInternalNavigation(a, e) {
     }
     const cmdPalette = document.getElementById('cmdPalette');
     if (cmdPalette) {
-        cmdPalette.addEventListener('click', function (e) { if (e.target === this) closeCmdPalette(); });
+        onBackdropClick(cmdPalette, closeCmdPalette);
     }
 
     // Close popovers when clicking elsewhere
@@ -1366,7 +1410,8 @@ function isInternalNavigation(a, e) {
             }
         }
         if (e.key === 'Escape') {
-            if (document.getElementById('cmdPalette').classList.contains('active')) {
+            if (isPaletteOpen()) {
+                e.preventDefault();  // handled: a dialog underneath stays open
                 closeCmdPalette();
                 return;
             }

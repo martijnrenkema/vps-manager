@@ -61,12 +61,6 @@ add_warning() {
 
 mkdir -p "$BACKUP_DIR/databases" "$BACKUP_DIR/configs" "$BACKUP_DIR/sites" "$(dirname "$LOG")"
 
-exec 9>"$LOCK_FILE"
-if ! flock -n 9; then
-    echo "$(date): Backup already running, exiting" >> "$LOG"
-    exit 1
-fi
-
 json_escape() {
     # -I: never import modules from the current directory (this runs as root)
     python3 -I -c 'import json,sys; print(json.dumps(sys.stdin.read().strip()))'
@@ -91,9 +85,13 @@ report_status() {
     # command-line argument, where every local user could read it in `ps`.
     # -K - works on all curl versions (unlike -H @file, which needs >= 7.55).
     # "source" keeps this run apart from the NAS pull on the dashboard.
-    webhook_secret_config | curl -s -K - -X POST "$WEBHOOK_URL" \
+    # --max-time: a dashboard that accepts the connection but never answers kept
+    # this run (and its lock) alive forever, so no later backup ran either.
+    webhook_secret_config | curl -fsS -K - --max-time 30 --retry 2 --retry-delay 5 --retry-connrefused \
+        -X POST "$WEBHOOK_URL" \
         -H "Content-Type: application/json" \
-        -d "{\"status\": \"$status\", \"source\": \"vps\", \"details\": $escaped}" > /dev/null 2>&1 || true
+        -d "{\"status\": \"$status\", \"source\": \"vps\", \"details\": $escaped}" > /dev/null 2>>"$LOG" \
+        || echo "$(date): WARNING: could not report '$status' to the dashboard" >> "$LOG"
 }
 
 report_failure() {
@@ -102,6 +100,65 @@ report_failure() {
     report_status "failure" "$err_msg"
 }
 trap 'report_failure $LINENO "$BASH_COMMAND"' ERR
+
+# Append mode: the lock file's mtime is the start time of the run holding it.
+exec 9>>"$LOCK_FILE"
+if ! flock -n 9; then
+    echo "$(date): Backup already running, exiting" >> "$LOG"
+    # Two overlapping starts are harmless, a run that hangs is not: until it
+    # ends no backup is made at all.
+    if [ -n "$(find "$LOCK_FILE" -mmin +360 2>/dev/null)" ]; then
+        report_status "failure" "Backup skipped: the run started at $(date -r "$LOCK_FILE" '+%Y-%m-%d %H:%M') is still running"
+    fi
+    exit 1
+fi
+touch "$LOCK_FILE"
+
+# A symlinked web root: find does not descend into a symlink argument
+[ ! -d "$WWW_DIR" ] || WWW_DIR=$(readlink -f "$WWW_DIR")
+
+find_www() {
+    # find below $WWW_DIR (first argument = maxdepth), including site
+    # directories that are a symlink to another disk. Links to another site in
+    # $WWW_DIR are skipped: those files are found under their real name.
+    # `|| true`: a directory that vanishes during the scan is not an error, and
+    # the ERR trap also fires inside < <(...).
+    local depth="$1" link target
+    shift
+    {
+        find "$WWW_DIR" -maxdepth "$depth" "$@"
+        for link in "$WWW_DIR"/*; do
+            [ -L "$link" ] && [ -d "$link" ] || continue
+            target=$(readlink -f "$link")
+            case "$target/" in "$WWW_DIR"/*) continue ;; esac
+            find "$link/" -maxdepth "$((depth - 1))" "$@"
+        done
+    } 2>/dev/null || true
+}
+
+# Access model: root (and BACKUP_READ_USER, the account the NAS pulls with)
+# may read file contents; nobody else.
+READ_GROUP=0
+READ_USER_OK=0
+if [ -n "$BACKUP_READ_USER" ]; then
+    if id -u "$BACKUP_READ_USER" >/dev/null 2>&1; then
+        READ_USER_OK=1
+        # Primary group instead of assuming a group named like the user
+        READ_GROUP=$(id -gn "$BACKUP_READ_USER")
+    else
+        echo "$(date): WARNING: BACKUP_READ_USER '$BACKUP_READ_USER' does not exist - backups stay root-only" >> "$LOG"
+    fi
+fi
+
+secure_dumps() {
+    # Called after each section, not only at the end: when a later step stops
+    # the run, the NAS must still be able to read the dumps that were made.
+    if [ "$READ_USER_OK" -eq 1 ]; then
+        chown -R "$BACKUP_READ_USER:$READ_GROUP" "$BACKUP_DIR/databases" "$BACKUP_DIR/configs" 2>/dev/null || true
+    fi
+    find "$BACKUP_DIR/databases" "$BACKUP_DIR/configs" -type d -exec chmod 750 {} \; 2>/dev/null || true
+    find "$BACKUP_DIR/databases" "$BACKUP_DIR/configs" -type f -exec chmod 640 {} + 2>/dev/null || true
+}
 
 is_listed() {
     local needle="$1"
@@ -115,9 +172,12 @@ is_listed() {
 safe_rsync() {
     # Exit 24 ("some files vanished before they could be transferred") is
     # normal on a live site (sessions, cache files); under set -e it aborted
-    # the whole backup. Every other non-zero exit still fails the run.
+    # the whole backup. Every other non-zero exit is returned to the caller.
+    # The caller's filters come first: rsync uses the first one that matches.
+    # Composer packages can have a source directory called cache/ (psr/cache).
     local rc=0
-    rsync -a --delete --delete-excluded \
+    rsync -a --delete --delete-excluded "$@" \
+        --include='vendor/**/cache/' \
         --exclude='.git/' \
         --exclude='.hg/' \
         --exclude='.svn/' \
@@ -129,11 +189,10 @@ safe_rsync() {
         --exclude='node_modules/' \
         --exclude='venv/' \
         --exclude='.venv/' \
-        --exclude='env/' \
         --exclude='.cache/' \
         --exclude='cache/' \
         --exclude='*.log' \
-        "$@" || rc=$?
+        || rc=$?
     if [ "$rc" -eq 24 ]; then
         echo "$(date): WARNING: files vanished during rsync of ${*: -2:1} (rsync exit 24), continuing" >> "$LOG"
         return 0
@@ -148,6 +207,12 @@ safe_rsync() {
 SYSTEM_DBS="information_schema|performance_schema|mysql|sys"
 DATABASES=""
 DB_COUNT=0
+# Dumps that the retention below must keep: without a new one, the last good
+# dump would otherwise be deleted after RETENTION_DAYS.
+KEEP_DUMPS=()
+# MariaDB 11+ may install only the mariadb/mariadb-dump names
+MYSQL_BIN=$(command -v mysql || command -v mariadb || true)
+MYSQLDUMP_BIN=$(command -v mysqldump || command -v mariadb-dump || true)
 # Hosts without a MySQL/MariaDB client simply have no databases to dump. But if
 # the client IS installed, a failing listing (MariaDB down, missing
 # /root/.my.cnf, auth error) must fail the backup: previously `|| true` hid it
@@ -168,38 +233,56 @@ local_mysql_server() {
     command -v mariadbd >/dev/null 2>&1 || command -v mysqld >/dev/null 2>&1 \
         || [ -x /usr/sbin/mariadbd ] || [ -x /usr/sbin/mysqld ]
 }
-if [ "$MYSQL_BACKUP" != "no" ] && command -v mysql >/dev/null 2>&1; then
-    if db_list=$(mysql -N -e "SHOW DATABASES" 2>/dev/null); then
-        # grep exits 1 when only system databases exist; that is not an error
-        DATABASES=$(printf '%s\n' "$db_list" | grep -Ev "^($SYSTEM_DBS)$" || true)
-    elif local_mysql_server; then
-        report_failure "$LINENO" "could not list MariaDB/MySQL databases (local server down or no credentials in /root/.my.cnf?)"
-        exit 1
-    else
-        MYSQL_NOTE=" (MySQL client present but no local server - skipped; set MYSQL_BACKUP=no to silence)"
-        echo "$(date): WARNING: mysql client found but no local MariaDB/MySQL server - database dump skipped" >> "$LOG"
+if [ "$MYSQL_BACKUP" = "no" ]; then
+    :
+elif [ -z "$MYSQL_BIN" ] || [ -z "$MYSQLDUMP_BIN" ]; then
+    if local_mysql_server; then
+        add_warning "MariaDB/MySQL is installed but its client (mysql, mysqldump) is not - no database dumped (set MYSQL_BACKUP=no if that is intended)"
+        KEEP_DUMPS=(! -name '*.sql.gz')
     fi
+elif db_list=$("$MYSQL_BIN" -N -e "SHOW DATABASES" 2>/dev/null); then
+    # grep exits 1 when only system databases exist; that is not an error
+    DATABASES=$(printf '%s\n' "$db_list" | grep -Ev "^($SYSTEM_DBS)$" || true)
+elif local_mysql_server; then
+    # Not a reason to skip the configs and sites as well
+    add_warning "could not list MariaDB/MySQL databases (local server down or no credentials in /root/.my.cnf?)"
+    KEEP_DUMPS=(! -name '*.sql.gz')
+else
+    MYSQL_NOTE=" (MySQL client present but no local server - skipped; set MYSQL_BACKUP=no to silence)"
+    echo "$(date): WARNING: mysql client found but no local MariaDB/MySQL server - database dump skipped" >> "$LOG"
 fi
 
 dump_mariadb() {
-    local db="$1"
-    local tmp="$2"
+    local db="$1" tmp="$2" err
+    # --routines/--events: left out by default, so stored procedures, functions
+    # and scheduled events were missing after a restore.
+    local opts=(--single-transaction --quick --routines --events --max-allowed-packet=512M)
 
-    if mysqldump --single-transaction --quick --max-allowed-packet=512M "$db" | gzip -c > "$tmp"; then
+    "$MYSQLDUMP_BIN" "${opts[@]}" "$db" 2>>"$LOG" | gzip -c > "$tmp" && return 0
+    "$MYSQLDUMP_BIN" "${opts[@]}" --skip-extended-insert "$db" 2>>"$LOG" | gzip -c > "$tmp" && return 0
+
+    # One object that cannot be dumped (a view on a dropped table, no rights on
+    # events): save everything else, but report the dump as incomplete.
+    err=$("$MYSQLDUMP_BIN" "${opts[@]}" --force "$db" 2>&1 >"$tmp.sql" | head -n 1 || true)
+    if tail -n 5 "$tmp.sql" | grep -q '^-- Dump completed' && gzip -c "$tmp.sql" > "$tmp"; then
+        rm -f "$tmp.sql"
+        add_warning "dump of $db is incomplete (${err:-unknown error})"
         return 0
     fi
-
-    rm -f "$tmp"
-    mysqldump --single-transaction --quick --skip-extended-insert --max-allowed-packet=512M "$db" | gzip -c > "$tmp"
+    rm -f "$tmp" "$tmp.sql"
+    return 1
 }
 
 while IFS= read -r db; do
     [ -n "$db" ] || continue
     tmp="$BACKUP_DIR/databases/${db}_$DATE.sql.gz.tmp"
     dest="$BACKUP_DIR/databases/${db}_$DATE.sql.gz"
-    dump_mariadb "$db" "$tmp"
-    mv "$tmp" "$dest"
-    DB_COUNT=$((DB_COUNT + 1))
+    if dump_mariadb "$db" "$tmp" && mv "$tmp" "$dest"; then
+        DB_COUNT=$((DB_COUNT + 1))
+    else
+        add_warning "dump of $db failed"
+        KEEP_DUMPS+=(! -name "${db}_*.sql.gz")
+    fi
 done <<< "$DATABASES"
 
 # Users and grants. The mysql system database is excluded above, so without
@@ -208,7 +291,7 @@ done <<< "$DATABASES"
 # or older MariaDB this logs a warning instead of failing the backup.
 if [ -n "$DATABASES" ]; then
     grants_tmp="$BACKUP_DIR/databases/_grants_$DATE.sql.gz.tmp"
-    if mysqldump --system=users 2>/dev/null | gzip -c > "$grants_tmp"; then
+    if "$MYSQLDUMP_BIN" --system=users 2>/dev/null | gzip -c > "$grants_tmp"; then
         mv "$grants_tmp" "$BACKUP_DIR/databases/_grants_$DATE.sql.gz"
     else
         rm -f "$grants_tmp"
@@ -228,7 +311,8 @@ snapshot_sqlite() {
     work=$(mktemp -d)
     chown "$owner" "$work"
     # -I: never import modules from the current directory (may be root)
-    runuser -u "$owner" -- python3 -I - "$src" "$work/snapshot.sqlite" <<'PY' || rc=$?
+    # timeout: backup() keeps retrying while an app holds an exclusive lock
+    timeout 900 runuser -u "$owner" -- python3 -I - "$src" "$work/snapshot.sqlite" <<'PY' || rc=$?
 import sqlite3, sys
 src = sqlite3.connect(sys.argv[1])
 dst = sqlite3.connect(sys.argv[2])
@@ -255,12 +339,18 @@ PY
 }
 
 # Auto-detect SQLite databases in /var/www. Exclude dependencies and skipped apps.
+declare -A sqlite_names=()
 while IFS= read -r -d '' dbfile; do
     relative="${dbfile#"$WWW_DIR"/}"
     sitename="${relative%%/*}"
     is_listed "$sitename" "$SKIP_DIRS" && continue
 
     safename=$(printf '%s' "$relative" | sed 's|/|_|g; s|\.db$||')
+    # data/main.db and data_main.db would share a name: never overwrite the first
+    if [ -n "${sqlite_names[$safename]:-}" ]; then
+        safename="${safename}_$(printf '%s' "$relative" | sha256sum | cut -c1-8)"
+    fi
+    sqlite_names[$safename]=1
     dest="$BACKUP_DIR/databases/${safename}_$DATE.db"
     # Not every *.db is SQLite (e.g. Thumbs.db): those are copied as-is, as
     # is a database whose snapshot fails (that one does make the run
@@ -269,10 +359,10 @@ while IFS= read -r -d '' dbfile; do
         snapshot_sqlite "$dbfile" "$dest" && continue
         add_warning "snapshot of $dbfile failed, copied it as-is"
     fi
-    cp "$dbfile" "$dest.tmp"
-    mv "$dest.tmp" "$dest"
-done < <(find "$WWW_DIR" -maxdepth 5 -name "*.db" -type f \
-    ! -path "*/node_modules/*" ! -path "*/venv/*" ! -path "*/.venv/*" -print0 2>/dev/null)
+    [ -e "$dbfile" ] || continue
+    { cp "$dbfile" "$dest.tmp" && mv "$dest.tmp" "$dest"; } || add_warning "could not copy $dbfile"
+done < <(find_www 5 -name "*.db" -type f \
+    ! -path "*/node_modules/*" ! -path "*/venv/*" ! -path "*/.venv/*" -print0 | sort -z)
 
 # SQLite databases outside $WWW_DIR. Only absolute paths: a relative one would
 # be resolved against whatever directory cron or the admin started us in.
@@ -309,33 +399,44 @@ for dbfile in $EXTRA_SQLITE_DBS; do
     fi
 done
 
-find "$BACKUP_DIR/databases" -type f -mtime +"$RETENTION_DAYS" -delete
+find "$BACKUP_DIR/databases" -type f -mtime +"$RETENTION_DAYS" "${KEEP_DUMPS[@]}" -delete
+secure_dumps
 
 # =============================================================================
 # CONFIGS - webserver, TLS, env files, WordPress config, cron/system metadata
 # =============================================================================
-if [ -d /etc/nginx ]; then
-    tar czf "$BACKUP_DIR/configs/nginx_$DATE.tar.gz" -C /etc/nginx sites-available/ conf.d/ 2>/dev/null || true
-fi
-if [ -d /etc/caddy ]; then
-    tar czf "$BACKUP_DIR/configs/caddy_$DATE.tar.gz" -C /etc caddy/ 2>/dev/null || true
-fi
-if [ -d /etc/letsencrypt ]; then
-    tar czf "$BACKUP_DIR/configs/letsencrypt_$DATE.tar.gz" -C /etc letsencrypt/ 2>/dev/null || true
-fi
+pack() {
+    # pack NAME TAR-ARGUMENTS...
+    local name="$1" rc=0
+    shift
+    tar czf "$BACKUP_DIR/configs/${name}_$DATE.tar.gz" "$@" 2>>"$LOG" || rc=$?
+    # 1 = a file changed while tar read it, normal on a live system
+    [ "$rc" -le 1 ] || add_warning "could not pack everything for ${name}_$DATE.tar.gz"
+}
 
-tar czf "$BACKUP_DIR/configs/system_$DATE.tar.gz" \
-    --ignore-failed-read \
-    /etc/cron.d /etc/crontab /etc/systemd/system /etc/php /etc/mysql \
-    /etc/fail2ban /etc/ufw /etc/ssh/sshd_config \
-    /root/.pm2/dump.pm2 /home/*/.pm2/dump.pm2 \
-    2>/dev/null || true
+# The whole directory: sites-available/ alone cannot be restored without the
+# snippets, htpasswd files and nginx.conf it refers to.
+[ ! -d /etc/nginx ] || pack nginx -C /etc/nginx .
+[ ! -d /etc/caddy ] || pack caddy -C /etc caddy/
+[ ! -d /etc/letsencrypt ] || pack letsencrypt -C /etc letsencrypt/
 
-# VPS Manager state: secrets and settings that cannot be restored from git
+# /var/spool/cron: the crontabs of root and other users (`crontab -e`, and the
+# Cronjobs page of the dashboard)
+system_paths=()
+for p in /etc/cron.d /etc/crontab /var/spool/cron /etc/systemd/system /etc/php /etc/mysql \
+    /etc/fail2ban /etc/ufw /etc/ssh/sshd_config /etc/ssh/sshd_config.d \
+    /root/.pm2/dump.pm2 /home/*/.pm2/dump.pm2; do
+    [ ! -e "$p" ] || system_paths+=("${p#/}")
+done
+[ "${#system_paths[@]}" -eq 0 ] || pack system --ignore-failed-read -C / "${system_paths[@]}"
+
+# VPS Manager state: secrets and settings that cannot be restored from git.
+# -h: data/ may be a symlink, and tar would pack only the link.
 if [ -d "$MANAGER_DATA_DIR" ]; then
-    tar czf "$BACKUP_DIR/configs/vps-manager-data_$DATE.tar.gz" \
-        --exclude='*.tmp' \
-        -C "$(dirname "$MANAGER_DATA_DIR")" "$(basename "$MANAGER_DATA_DIR")"
+    manager_dir=$(dirname "$MANAGER_DATA_DIR")
+    manager_paths=("$(basename "$MANAGER_DATA_DIR")")
+    [ ! -f "$manager_dir/.env" ] || manager_paths+=(.env)
+    pack vps-manager-data -h --exclude='*.tmp' -C "$manager_dir" "${manager_paths[@]}"
 fi
 
 extra_paths=()
@@ -349,15 +450,20 @@ for p in $EXTRA_CONFIG_PATHS; do
             continue
             ;;
     esac
+    p="${p%/}"
     if [ -e "$p" ]; then
         extra_paths+=("${p#/}")
+        # Of a symlink tar packs only the link itself
+        if [ -L "$p" ]; then
+            target=$(readlink -f "$p")
+            extra_paths+=("${target#/}")
+        fi
     else
         add_warning "EXTRA_CONFIG_PATHS entry $p not found"
     fi
 done
 if [ "${#extra_paths[@]}" -gt 0 ]; then
-    tar czf "$BACKUP_DIR/configs/extra_$DATE.tar.gz" -C / "${extra_paths[@]}" \
-        || add_warning "could not pack EXTRA_CONFIG_PATHS"
+    pack extra -C / "${extra_paths[@]}"
 fi
 
 # Process substitution instead of a pipe: in a pipe subshell a failing cp
@@ -369,18 +475,17 @@ fi
 while IFS= read -r envfile; do
     sitename=$(basename "$(dirname "$envfile")")
     is_listed "$sitename" "$SKIP_CONFIG_DIRS" && continue
-    cp "$envfile" "$BACKUP_DIR/configs/${sitename}-env_$DATE.env"
-    touch "$BACKUP_DIR/configs/${sitename}-env_$DATE.env"
-done < <(find "$WWW_DIR" -maxdepth 2 -name ".env" -type f 2>/dev/null)
+    cp "$envfile" "$BACKUP_DIR/configs/${sitename}-env_$DATE.env" || add_warning "could not copy $envfile"
+done < <(find_www 2 -name ".env" -type f)
 
 while IFS= read -r wpconfig; do
     sitename=$(basename "$(dirname "$wpconfig")")
     is_listed "$sitename" "$SKIP_CONFIG_DIRS" && continue
-    cp "$wpconfig" "$BACKUP_DIR/configs/${sitename}-wp-config_$DATE.php"
-    touch "$BACKUP_DIR/configs/${sitename}-wp-config_$DATE.php"
-done < <(find "$WWW_DIR" -maxdepth 2 -name "wp-config.php" -type f 2>/dev/null)
+    cp "$wpconfig" "$BACKUP_DIR/configs/${sitename}-wp-config_$DATE.php" || add_warning "could not copy $wpconfig"
+done < <(find_www 2 -name "wp-config.php" -type f)
 
 find "$BACKUP_DIR/configs" -type f -mtime +"$RETENTION_DAYS" -delete
+secure_dumps
 
 # =============================================================================
 # SITES - restorable site data without dependencies, caches, or manager source
@@ -392,6 +497,11 @@ for skip in $SKIP_DIRS; do
     esac
 done
 
+mirror() {
+    # One site that cannot be read completely must not stop the others
+    safe_rsync "$@" || add_warning "site $sitename was not copied completely"
+}
+
 for sitedir in "$WWW_DIR"/*/; do
     [ -d "$sitedir" ] || continue
     sitename=$(basename "$sitedir")
@@ -400,29 +510,48 @@ for sitedir in "$WWW_DIR"/*/; do
     destdir="$BACKUP_DIR/sites/$sitename"
     mkdir -p "$destdir"
 
+    # Python virtualenvs, whatever their name is
+    venvs=()
+    while IFS= read -r -d '' cfg; do
+        venv="${cfg#"$sitedir"}"
+        venv=$(printf '%s' "${venv%/pyvenv.cfg}" | sed 's/[][*?\\]/\\&/g')
+        venvs+=("--exclude=/$venv/")
+    done < <(find "$sitedir" -maxdepth 5 -name node_modules -prune -o -name pyvenv.cfg -print0 2>/dev/null || true)
+
     if [ -f "$sitedir/wp-config.php" ]; then
+        # Plugins and themes are code: a cache/ in there is source, not a cache
         for subdir in uploads themes plugins; do
             if [ -d "$sitedir/wp-content/$subdir" ]; then
-                safe_rsync "$sitedir/wp-content/$subdir/" "$destdir/wp-content-$subdir/"
+                filters=()
+                [ "$subdir" = uploads ] || filters=(--include='cache/')
+                mirror "${filters[@]}" "$sitedir/wp-content/$subdir/" "$destdir/wp-content-$subdir/"
             fi
         done
-        safe_rsync \
-            --exclude='wp-admin/' --exclude='wp-includes/' \
-            --exclude='wp-content/' --exclude='wp-*.php' \
-            --exclude='index.php' --exclude='license.txt' \
-            --exclude='readme.html' --exclude='xmlrpc.php' \
+        # The rest of wp-content: mu-plugins, languages, drop-ins such as
+        # object-cache.php. Without the archives of other backup plugins.
+        if [ -d "$sitedir/wp-content" ]; then
+            mirror --exclude='/uploads/' --exclude='/themes/' --exclude='/plugins/' \
+                --exclude='/upgrade/' --exclude='/upgrade-temp-backup/' \
+                --exclude='/backup*/' --exclude='/updraft/' \
+                --exclude='/ai1wm-backups/' --exclude='/wpvividbackups/' \
+                "$sitedir/wp-content/" "$destdir/wp-content-other/"
+        fi
+        # Anchored with a leading /: only WordPress core in the root of the
+        # site. Without it these names were dropped in every subdirectory,
+        # including the index.php of another app or a second WordPress.
+        mirror "${venvs[@]}" \
+            --exclude='/wp-admin/' --exclude='/wp-includes/' \
+            --exclude='/wp-content/' --exclude='/wp-*.php' \
+            --exclude='/index.php' --exclude='/license.txt' \
+            --exclude='/readme.html' --exclude='/xmlrpc.php' \
             "$sitedir" "$destdir/custom/"
     elif [ -f "$sitedir/package.json" ]; then
-        safe_rsync \
-            --exclude='.next/' \
-            --exclude='dist/' \
-            --exclude='build/' \
-            --exclude='coverage/' \
-            --exclude='certificates/' \
-            --exclude='backups/' \
-            "$sitedir" "$destdir/"
+        filters=(--exclude='.next/' --exclude='/coverage/' --exclude='/certificates/' --exclude='/backups/')
+        # Build output can only be rebuilt when the source is here too
+        [ ! -d "$sitedir/src" ] || filters+=(--exclude='/dist/' --exclude='/build/')
+        mirror "${venvs[@]}" "${filters[@]}" "$sitedir" "$destdir/"
     else
-        safe_rsync "$sitedir" "$destdir/"
+        mirror "${venvs[@]}" "$sitedir" "$destdir/"
     fi
 done
 
@@ -460,33 +589,19 @@ done
 find sites -type f -print0 2>/dev/null | sort -z | xargs -0r sha256sum >> "$tmp_checksum"
 mv "$tmp_checksum" "$CHECKSUM_FILE"
 
-# Access model: root (and BACKUP_READ_USER, the account the NAS pulls with)
-# may read file contents; nobody else. Site mirrors contain each site's .env
-# and other secrets, so site files are 640 with group = the read user's primary
-# group (root if no read user is configured). Previously they were 644, which
-# undid `umask 027` and let every local user read all site secrets.
+# Site mirrors contain each site's .env and other secrets, so site files are 640
+# with group = the read user's primary group (root if no read user is
+# configured). Previously they were 644, which undid `umask 027` and let every
+# local user read all site secrets.
 # Directories stay 755 on purpose: names/sizes/mtimes are not secret and the
 # dashboard (which may run unprivileged) walks sites/ to show backup sizes.
-READ_GROUP=0
-READ_USER_OK=0
-if [ -n "$BACKUP_READ_USER" ]; then
-    if id -u "$BACKUP_READ_USER" >/dev/null 2>&1; then
-        READ_USER_OK=1
-        # Primary group instead of assuming a group named like the user
-        READ_GROUP=$(id -gn "$BACKUP_READ_USER")
-    else
-        echo "$(date): WARNING: BACKUP_READ_USER '$BACKUP_READ_USER' does not exist - backups stay root-only" >> "$LOG"
-    fi
-fi
 find "$BACKUP_DIR" -type d -exec chmod 755 {} +
 chgrp -R "$READ_GROUP" "$BACKUP_DIR/sites"
 find "$BACKUP_DIR/sites" -type f -exec chmod 640 {} +
+secure_dumps
 if [ "$READ_USER_OK" -eq 1 ]; then
-    chown -R "$BACKUP_READ_USER:$READ_GROUP" "$BACKUP_DIR/databases" "$BACKUP_DIR/configs" 2>/dev/null || true
     chown "$BACKUP_READ_USER:$READ_GROUP" "$CHECKSUM_FILE" 2>/dev/null || true
 fi
-find "$BACKUP_DIR/databases" "$BACKUP_DIR/configs" -type d -exec chmod 750 {} \; 2>/dev/null || true
-find "$BACKUP_DIR/databases" "$BACKUP_DIR/configs" -type f -exec chmod 640 {} \; 2>/dev/null || true
 chmod 644 "$CHECKSUM_FILE"
 
 CHECKSUM_COUNT=$(wc -l < "$CHECKSUM_FILE")

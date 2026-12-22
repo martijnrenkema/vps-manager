@@ -110,7 +110,7 @@ async function bulkPm2Action(action) {
         });
         if (!result) return;
         bulkSummaryToast(result, PM2_VERBS[action] || action, names.length === 1 ? 'process' : 'processes');
-        setTimeout(function() { location.reload(); }, 1500);
+        reloadAfterBulk(result);
     });
 }
 </script>

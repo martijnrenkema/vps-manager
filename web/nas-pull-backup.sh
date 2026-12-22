@@ -96,9 +96,11 @@ report_status() {
     # command-line argument, where every local user could read it in `ps`.
     # -K - works on all curl versions (unlike -H @file, which needs >= 7.55).
     # "source" keeps this run apart from the VPS backup on the dashboard.
-    webhook_curl_config | curl -s -K - -X POST "$WEBHOOK_URL" \
+    # --max-time: without it a dashboard that never answers keeps the lock held.
+    webhook_curl_config | curl -fsS -K - --max-time 30 --retry 2 -X POST "$WEBHOOK_URL" \
         -H "Content-Type: application/json" \
-        -d "{\"status\": \"$status\", \"source\": \"nas\", \"details\": \"$escaped\"}" > /dev/null 2>&1 || true
+        -d "{\"status\": \"$status\", \"source\": \"nas\", \"details\": \"$escaped\"}" > /dev/null 2>>"$LOG" \
+        || echo "$(date): WARNING: could not report '$status' to the dashboard" >> "$LOG"
 }
 
 fail() {
@@ -119,52 +121,51 @@ RSYNC_OUTPUT_FILE="$LOCAL_DIR/.rsync-output.$$"
 VERIFY_OUTPUT_FILE="$LOCAL_DIR/.verify-output.$$"
 trap 'rm -f "$RSYNC_OUTPUT_FILE" "$VERIFY_OUTPUT_FILE"' EXIT
 
-trap - ERR
-set +e
-# Only skip vps-backup.sh's own in-progress files (database dumps and the
-# checksum manifest are written as *.tmp and renamed). A bare '*.tmp' also
-# dropped site files named *.tmp that the manifest lists, so sha256sum -c
-# failed every day and no snapshot was made.
-rsync -avz --delete --delay-updates --stats \
-    --exclude='.vps-backup.lock' \
-    --exclude='/databases/*.tmp' \
-    --exclude='/checksums_*.sha256.tmp' \
-    -e "ssh -p $SSH_PORT -o BatchMode=yes -o ConnectTimeout=30" \
-    "$VPS:${REMOTE_DIR%/}/" "$DATA_DIR/" > "$RSYNC_OUTPUT_FILE" 2>&1
-RSYNC_EXIT=$?
-set -e
-trap 'report_failure $LINENO "$BASH_COMMAND"' ERR
+pull() {
+    # Only skip vps-backup.sh's own in-progress files (database dumps and the
+    # checksum manifest are written as *.tmp and renamed). A bare '*.tmp' also
+    # dropped site files named *.tmp that the manifest lists, so sha256sum -c
+    # failed every day and no snapshot was made.
+    local rc=0
+    rsync -avz --delete --delay-updates --stats "$@" \
+        --exclude='.vps-backup.lock' \
+        --exclude='/databases/*.tmp' \
+        --exclude='/databases/*.tmp.sql' \
+        --exclude='/checksums_*.sha256.tmp' \
+        -e "ssh -p $SSH_PORT -o BatchMode=yes -o ConnectTimeout=30" \
+        "$VPS:${REMOTE_DIR%/}/" "$DATA_DIR/" > "$RSYNC_OUTPUT_FILE" 2>&1 || rc=$?
+    cat "$RSYNC_OUTPUT_FILE" >> "$LOG"
+    [ "$rc" -eq 0 ] || fail "NAS pull failed - rsync exit code: $rc"
+}
 
-cat "$RSYNC_OUTPUT_FILE" >> "$LOG"
+verify() {
+    # Checks the newest manifest; sets TOTAL, FAILED and PASSED
+    local manifest rc=0
+    manifest=$(ls -t "$DATA_DIR"/checksums_*.sha256 2>/dev/null | head -1 || true)
+    [ -n "$manifest" ] || fail "NAS pull failed - no checksum file found"
+    LATEST_CHECKSUM="$manifest"
+    (cd "$DATA_DIR" && sha256sum -c "$(basename "$manifest")") > "$VERIFY_OUTPUT_FILE" 2>&1 || rc=$?
+    TOTAL=$(wc -l < "$manifest")
+    FAILED=$(grep -c "FAILED" "$VERIFY_OUTPUT_FILE" || true)
+    PASSED=$((TOTAL - FAILED))
+    return "$rc"
+}
 
-if [ "$RSYNC_EXIT" -ne 0 ]; then
-    fail "NAS pull failed - rsync exit code: $RSYNC_EXIT"
+pull
+if ! verify; then
+    # rsync skips a file whose size and time are unchanged, so a copy that got
+    # damaged on this side was never repaired and every later pull failed too.
+    echo "$(date): $FAILED of $TOTAL checksums failed, pulling again with --checksum" >> "$LOG"
+    pull --checksum
+    if ! verify; then
+        tail -40 "$VERIFY_OUTPUT_FILE" >> "$LOG"
+        fail "NAS pull failed - checksum verification failed: $PASSED/$TOTAL OK, $FAILED FAILED"
+    fi
 fi
 
 TOTAL_SIZE=$(du -sh "$DATA_DIR/" | cut -f1)
 TRANSFERRED=$(awk -F: '/Total transferred file size/ {gsub(/^[ \t]+| bytes|,/,"",$2); print $2}' "$RSYNC_OUTPUT_FILE" | tail -1)
 SPEEDUP=$(awk '/speedup is/ {print $NF}' "$RSYNC_OUTPUT_FILE" | tail -1)
-
-LATEST_CHECKSUM=$(ls -t "$DATA_DIR"/checksums_*.sha256 2>/dev/null | head -1 || true)
-[ -n "$LATEST_CHECKSUM" ] || fail "NAS pull failed - no checksum file found"
-
-pushd "$DATA_DIR" > /dev/null
-trap - ERR
-set +e
-sha256sum -c "$(basename "$LATEST_CHECKSUM")" > "$VERIFY_OUTPUT_FILE" 2>&1
-VERIFY_EXIT=$?
-set -e
-trap 'report_failure $LINENO "$BASH_COMMAND"' ERR
-
-TOTAL=$(wc -l < "$(basename "$LATEST_CHECKSUM")")
-FAILED=$(grep -c "FAILED" "$VERIFY_OUTPUT_FILE" || true)
-PASSED=$((TOTAL - FAILED))
-popd > /dev/null
-
-if [ "$VERIFY_EXIT" -ne 0 ]; then
-    tail -40 "$VERIFY_OUTPUT_FILE" >> "$LOG"
-    fail "NAS pull failed - checksum verification failed: $PASSED/$TOTAL OK, $FAILED FAILED"
-fi
 
 CHECKSUM_RESULT="$TOTAL/$TOTAL checksums OK"
 
